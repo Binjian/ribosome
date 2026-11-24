@@ -139,6 +139,48 @@ def test_upgrade_adds_every_missing_row_group_and_item_without_repeating_existin
     assert all(progress.closed for progress in Progress.instances)
 
 
+@pytest.mark.parametrize('archived', [False, True])
+def test_relocated_corpus_reuses_verified_output_and_publishes_current_paths(case, archived):
+    file, output, checkpoint, original, requests, images, _ = case
+    previous_root = file.parent
+    current_root = previous_root / 'relocated'
+    current_root.mkdir()
+    current_file = file.rename(current_root / file.name)
+    current_output = current_root / output.name
+    current_checkpoint = current_root / checkpoint.name
+    if not archived:
+        output.rename(current_output)
+        checkpoint.rename(current_checkpoint)
+    source_checkpoint = checkpoint if archived else current_checkpoint
+    previous_checkpoint = source_checkpoint.read_bytes()
+    previous_output = (output if archived else current_output).read_bytes()
+
+    async def batch():
+        return await app.summarize_object_documents(
+            [current_file], object(), 'offline', checkpoint_path=current_checkpoint,
+            resume_from=((source_checkpoint, previous_root),), progress_factory=Progress,
+            progress_interval=60, leaf_min_len=99999)
+
+    row, = asyncio.run(batch())
+    assert row['status'] == 'completed' and row['resumed'] and row['filled_summaries'] == 0
+    assert row['output'] == str(current_output)
+    assert not requests and not images
+    assert current_output.read_bytes() != previous_output
+    tree = json.loads(current_output.read_text())
+    assert tree['file_path'] == str(current_file)
+    assert tree['summary'] == original['summary']
+    figure = next(n['object'] for n in sut._object_nodes(tree) if n['object']['type'] == 'figure')
+    assert figure['source_file'] == str(current_file)
+    assert figure['images'][0]['resolved_src'] == str(current_root / 'diagram.png')
+    saved = json.loads(current_checkpoint.read_text())
+    assert saved['entries'][str(current_file)]['signature'] == shared.SummaryCheckpoint.signature(current_file)
+    if archived:
+        assert output.read_bytes() == previous_output
+        assert checkpoint.read_bytes() == previous_checkpoint
+    row, = asyncio.run(batch())
+    assert row['resumed'] and not row['incremental'] and not requests and not images
+
+
 @pytest.mark.parametrize('kind', ['table', 'list', 'table_row', 'table_row_group', 'list_item'])
 def test_only_the_missing_summary_is_generated_even_under_summarized_parents(case, kind):
     _, output, _, original, requests, images, batch = case

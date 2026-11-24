@@ -241,17 +241,24 @@ class SummaryCheckpoint:
                 self.entries = saved["entries"]
 
     @staticmethod
-    def signature(file):
-        paths = [file, file.with_name(f"{file.stem}_ast.json"),
-                 file.with_name(f"{file.stem}_semantics.json")]
-        return {str(path.resolve()): hashlib.sha256(path.read_bytes()).hexdigest()
-                if path.is_file() else None for path in paths}
+    def signature(file, *, previous_file=None, output=None):
+        def artifacts(markdown):
+            return (markdown, markdown.with_name(f"{markdown.stem}_ast.json"),
+                    markdown.with_name(f"{markdown.stem}_semantics.json"))
 
-    def completed(self, file):
-        entry = self.entries.get(str(file.resolve()))
+        paths = artifacts(file)
+        keys = paths if previous_file is None else artifacts(previous_file)
+        if output is not None:
+            paths = (*paths[:2], output)
+        return {str(key.resolve()): hashlib.sha256(path.read_bytes()).hexdigest()
+                if path.is_file() else None for key, path in zip(keys, paths)}
+
+    def completed(self, file, *, previous_file=None, output=None):
+        entry = self.entries.get(str((previous_file or file).resolve()))
+        output = output or file.with_name(f"{file.stem}_semantics.json")
         if entry and entry["row"]["status"] == "completed" \
-                and entry["signature"] == self.signature(file) \
-                and file.with_name(f"{file.stem}_semantics.json").is_file():
+                and output.is_file() \
+                and entry["signature"] == self.signature(file, previous_file=previous_file, output=output):
             return dict(entry["row"], file=str(file), resumed=True)
 
     def record(self, file, row):

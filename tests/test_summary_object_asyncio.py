@@ -335,7 +335,7 @@ def test_limits_validate_selected_object_module(monkeypatch):
         shared.configure_summary_limits(summary_module='invalid')
 
 
-def test_notebook_validates_compiles_and_uses_both_corpora():
+def test_notebook_validates_compiles_and_configures_corpora():
     notebook = read('nbs/05.application.summary.object.ipynb', as_version=4)
     validate(notebook)
     for cell in notebook.cells:
@@ -379,19 +379,27 @@ def test_notebook_configuration_uses_project_env_and_api_key(tmp_path, monkeypat
                         'request_timeout': 300.0, 'max_tokens': 2048, 'think': False,
                         'request_retries': 2}
     assert namespace['SUMMARY_MODEL'] == 'vision'
+    assets = tmp_path / 'assets'
+    siasun = assets / 'SIASUN'
+    misc = assets / 'misc'
     assert namespace['INPUT_DIRS'] == [
-        tmp_path / 'assets' / 'code-docs.4.0' / '.md',
-        tmp_path / 'assets' / 'code-docs.5.0' / '.md',
+        siasun / 'code-docs.4.0' / '.md',
+        siasun / 'code-docs.5.0' / '.md',
+        siasun / 'office.remaining' / '.md',
     ]
-    assert namespace['IGNORED_IMAGES_DIR'] == tmp_path / 'assets' / 'images_ignored'
+    assert namespace['IGNORED_IMAGES_DIR'] == misc / 'images_ignored'
     assert namespace['PREVIEW_OUTPUTS'] == 3
     assert namespace['RESUME'] is True
     # This user-editable switch may be enabled in a saved notebook.
     assert isinstance(namespace['RUN_REMAINING_SUMMARY'], bool)
-    assert namespace['REMAINING_SOURCE_DIR'] == tmp_path / 'assets' / 'md.json.semantics.summary'
+    assert namespace['REMAINING_SOURCE_DIR'] == misc / 'md.json.semantics.summary'
     assert namespace['REMAINING_COMPARE_DIRS'] == namespace['INPUT_DIRS']
-    assert namespace['REMAINING_INPUT_DIR'] == tmp_path / 'assets' / 'md.json.semantics.remaining'
+    assert namespace['REMAINING_INPUT_DIR'] == misc / 'md.json.semantics.remaining'
     assert namespace['REMAINING_CHECKPOINT'] == namespace['REMAINING_INPUT_DIR'] / '.object-summary-checkpoint.json'
+    assert namespace['CHECKPOINT_SOURCES'][namespace['OFFICE_INPUT_DIR']] == (
+        (namespace['REMAINING_CHECKPOINT'], namespace['REMAINING_INPUT_DIR']),
+        (namespace['REMAINING_CHECKPOINT'], assets / 'md.json.semantics.remaining'),
+    )
     assert namespace['os'].environ['PROJ_ROOT'] == str(tmp_path)
     env.write_text('OLLAMA_HOST=http://configured:11434\n')
     with pytest.raises(ValueError, match='OLLAMA_SUMMARY_MODEL'):
@@ -507,6 +515,7 @@ def test_notebook_remaining_batch_reuses_settings_and_handles_empty_selection(tm
         Path=Path, perf_counter=perf_counter, RUN_REMAINING_SUMMARY=enabled, remaining_md_files=files,
         remaining_selected_paths={str(file) for file in files},
         REMAINING_INPUT_DIR=root, REMAINING_CHECKPOINT=root / '.object-summary-checkpoint.json',
+        CHECKPOINT_SOURCES={},
         ollama_client=client, SUMMARY_MODEL='configured-model', DOCUMENT_CONCURRENCY=7,
         RESUME=True, OLLAMA_HOSTS=['configured-host'], LANG='en', LEAF_MIN_LEN=123, MIN_LEN=456,
         summarize_object_documents=summarize, results=original_results,
@@ -523,6 +532,7 @@ def test_notebook_remaining_batch_reuses_settings_and_handles_empty_selection(tm
         assert {key: value for key, value in kwargs.items() if key != 'completed_callback'} == dict(
             corpus=root.name, concurrency=7, progress_interval=0.25,
             checkpoint_path=root / '.object-summary-checkpoint.json',
+            resume_from=(),
             resume=True, checkpoint_host=['configured-host'], lang='en', leaf_min_len=123, min_len=456,
         )
         assert scope['remaining_completed_paths'] == (str(file.relative_to(root)),)

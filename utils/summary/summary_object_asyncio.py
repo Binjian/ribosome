@@ -90,6 +90,37 @@ def discover_markdown(input_dir):
     return files
 
 
+def _relocated_completion(file, checkpoint, sources):
+    """Find a signed output for the same relative Markdown path before a move."""
+    current_root = checkpoint.path.parent
+    if not file.is_relative_to(current_root):
+        return None
+    relative = file.relative_to(current_root)
+    output = file.with_name(f"{file.stem}_semantics.json")
+    archive_relative = relative.with_name(output.name) if not output.exists() else None
+    for source, previous_root in sources:
+        previous_file = previous_root / relative
+        saved_output = output if archive_relative is None else source.path.parent / archive_relative
+        row = source.completed(file, previous_file=previous_file, output=saved_output)
+        if row is not None:
+            return row, saved_output, previous_root
+    return None
+
+
+def _relocate_tree_paths(tree, previous_root, current_root):
+    pending = [tree]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, list):
+            pending.extend(node)
+        elif isinstance(node, dict):
+            for key in ("file_path", "source_file", "resolved_src"):
+                value = node.get(key)
+                if isinstance(value, str) and Path(value).is_relative_to(previous_root):
+                    node[key] = str(current_root / Path(value).relative_to(previous_root))
+            pending.extend(node.values())
+
+
 async def check_model(client, model, host):
     """Verify the configured model is installed before starting a batch."""
     try:
@@ -272,6 +303,7 @@ async def summarize_object_documents(
     files, client, model, *, corpus="", concurrency=4, progress_interval=0.25,
     checkpoint_path=None, resume=True, checkpoint_host=None, lang="zh",
     leaf_min_len=100, min_len=None, progress_factory=tqdm, completed_callback=None,
+    resume_from=(),
 ):
     """Summarize Markdown directly into atomic, recursively structured outputs.
 
@@ -285,6 +317,9 @@ async def summarize_object_documents(
     summaries; fill only those gaps while retaining existing summaries, including
     parent/prose/document text. Publish upgrades atomically and checkpoint them;
     failures retain the previous completed output and checkpoint for retry.
+    ``resume_from`` supplies (checkpoint path, previous corpus root) pairs for
+    relocated corpora with the same relative Markdown paths. Keep the active
+    checkpoint in the current corpus root.
     Set resume=False only when intentionally rebuilding every document.
     """
     from ribosome.core.dom.summary import object as dom_summary
@@ -312,16 +347,33 @@ async def summarize_object_documents(
     try:
         snapshot = await dom_summary._prepare_ignored_images()
         image_token = dom_summary._ignored_images.set(snapshot)
-        checkpoint = (SummaryCheckpoint(
-            checkpoint_path, model, checkpoint_host, resume, ignore_host=True,
-            ignore_settings=("object_schema_version",),
-            settings={"summarizer": "object", "object_schema_version": 5, "lang": lang,
-                      "leaf_min_len": leaf_min_len, "min_len": min_len,
-                      "ignored_images_signature": snapshot.signature,
-                      "generation": ({"think": client.think, "max_tokens": client.max_tokens}
-                                     if isinstance(client, SummaryAsyncClient) else None)},
-        ) if checkpoint_path is not None else None)
-        saved_rows = [checkpoint.completed(file) if checkpoint else None for file in files]
+        settings = {"summarizer": "object", "object_schema_version": 5, "lang": lang,
+                    "leaf_min_len": leaf_min_len, "min_len": min_len,
+                    "ignored_images_signature": snapshot.signature,
+                    "generation": ({"think": client.think, "max_tokens": client.max_tokens}
+                                   if isinstance(client, SummaryAsyncClient) else None)}
+
+        def load_checkpoint(path):
+            return SummaryCheckpoint(path, model, checkpoint_host, resume, ignore_host=True,
+                                     ignore_settings=("object_schema_version",), settings=settings)
+
+        if checkpoint_path is not None:
+            checkpoint = load_checkpoint(Path(checkpoint_path).resolve())
+        sources = []
+        if checkpoint is not None and resume:
+            source_checkpoints = {checkpoint.path: checkpoint}
+            for path, previous_root in resume_from:
+                path = Path(path).resolve()
+                if path not in source_checkpoints:
+                    source_checkpoints[path] = load_checkpoint(path)
+                sources.append((source_checkpoints[path], Path(previous_root).resolve()))
+        completions = []
+        for file in files:
+            row = checkpoint.completed(file) if checkpoint else None
+            completion = (row, None, None) if row is not None else None
+            if row is None and sources and str(file) not in checkpoint.entries:
+                completion = _relocated_completion(file, checkpoint, sources)
+            completions.append(completion)
         results = [None] * len(files)
         pending = iter(enumerate(files))
         durations = []
@@ -512,7 +564,8 @@ async def summarize_object_documents(
                     render()
 
                 try:
-                    if (checkpoint is not None and resume and saved_rows[index] is None
+                    completion = completions[index]
+                    if (checkpoint is not None and resume and completion is None
                             and _partial_path(file).is_file()):
                         resume_progress('resume: locating partial progress', 0, 0, 'objects')
                         state['partial'] = await _run_resume_work(
@@ -524,19 +577,23 @@ async def summarize_object_documents(
                                 on_progress=resume_progress, interval=progress_interval)
                             row['resumed'] = True
                         state.pop('resume_progress', None)
-                    if saved_rows[index] is not None:
+                    if completion is not None:
                         state["phase"] = "checking saved summaries"
-                        tree = json.loads(output.read_text(encoding="utf-8"))
+                        saved_row, saved_output, previous_root = completion
+                        tree = json.loads((saved_output or output).read_text(encoding="utf-8"))
+                        if previous_root is not None:
+                            _relocate_tree_paths(tree, previous_root, checkpoint.path.parent)
                         work, missing, changed = _prepare_incremental_tree(file, tree, dom_summary)
                         state['sections_total'] = state['sections_done'] = _section_count(tree)
-                        if not work and not changed:
-                            results[index] = dict(saved_rows[index], corpus=str(corpus),
+                        if not work and not changed and previous_root is None:
+                            results[index] = dict(saved_row, corpus=str(corpus),
                                                   incremental=False, filled_summaries=0)
                             resumed_count += 1
                             totals["documents"] += 1
                             totals["status"] = "resumed"
                             return
                         row["incremental"] = True
+                        row["resumed"] = previous_root is not None
                         state['known_ids'] = {str(node['object']['id']) for node in work}
                         state["total"] = len(state['known_ids'])
                         totals["objects"] += state["total"]
@@ -589,7 +646,7 @@ async def summarize_object_documents(
                     row.update(client.metrics.snapshot(document=str(file)))
                 # A failed upgrade must retain the reusable completed entry;
                 # otherwise its next rerun would regenerate the whole document.
-                if checkpoint and (saved_rows[index] is None or row["status"] == "completed"):
+                if checkpoint and (completions[index] is None or row["status"] == "completed"):
                     checkpoint.record(file, row)
                 if checkpoint is not None and row['status'] == 'completed':
                     _partial_path(file).unlink(missing_ok=True)
