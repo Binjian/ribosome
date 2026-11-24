@@ -257,7 +257,7 @@ def test_sx322018_notebook_function_uses_configured_root_and_exports(tmp_path, m
                 child.update(summarized(child))
             if ignored_figure and result['type'] == 'figure':
                 result.update(summary='', summary_ignored=True)
-                result['images'][0]['ignored_reference'] = 'assets/images_ignored/logo.png'
+                result['images'][0]['ignored_reference'] = 'assets/SIASUN/images_ignored/logo.png'
             return result
         objects = [summarized(record) for record in records]
         return {'blocks': [{'t': 'Section', 'c': [

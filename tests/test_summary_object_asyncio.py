@@ -387,7 +387,7 @@ def test_notebook_configuration_uses_project_env_and_api_key(tmp_path, monkeypat
         siasun / 'code-docs.5.0' / '.md',
         siasun / 'office.remaining' / '.md',
     ]
-    assert namespace['IGNORED_IMAGES_DIR'] == misc / 'images_ignored'
+    assert namespace['IGNORED_IMAGES_DIR'] == siasun / 'images_ignored'
     assert namespace['PREVIEW_OUTPUTS'] == 3
     assert namespace['RESUME'] is True
     # This user-editable switch may be enabled in a saved notebook.
@@ -544,7 +544,7 @@ def test_notebook_remaining_batch_reuses_settings_and_handles_empty_selection(tm
 def test_saved_output_preview_includes_nested_rows_and_items_and_accepts_only_intentional_empty_summaries(tmp_path, monkeypatch):
     from PIL import Image
     monkeypatch.setenv('PROJ_ROOT', str(tmp_path))
-    references = tmp_path / 'assets' / 'images_ignored'
+    references = tmp_path / 'assets' / 'SIASUN' / 'images_ignored'
     references.mkdir(parents=True)
     Image.new('RGB', (40, 20), 'red').save(references / 'logo.png')
     (tmp_path / 'logo.png').write_bytes((references / 'logo.png').read_bytes())

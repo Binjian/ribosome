@@ -33,7 +33,7 @@ def artwork():
 
 
 def save_reference(root, image=None, name='nested/reference.png'):
-    path = root / 'assets' / 'images_ignored' / name
+    path = root / 'assets' / 'SIASUN' / 'images_ignored' / name
     path.parent.mkdir(parents=True, exist_ok=True)
     (artwork() if image is None else image).save(path)
     return path
@@ -127,7 +127,7 @@ def test_matching_limits_include_the_boundary(aspect, hash_bits, pixel_differenc
 
 @pytest.mark.parametrize('directory', ['missing', 'empty', 'non_images'])
 def test_missing_or_empty_set_disables_filtering(image_root, directory):
-    folder = image_root / 'assets' / 'images_ignored'
+    folder = image_root / 'assets' / 'SIASUN' / 'images_ignored'
     if directory != 'missing': folder.mkdir(parents=True)
     if directory == 'non_images': (folder / 'README.txt').write_text('not an image')
     snapshot = object_utils._load_ignored_image_snapshot()
