@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import csv
 import hashlib
+from io import StringIO
 import json
 from pathlib import Path
 import re
@@ -11,7 +13,7 @@ import pandas as pd
 
 from ribosome.core.dom.embedding.object import collect_object_records
 from ribosome.rag.object import canonical
-from .object_rag_evaluation import atomic_json, digest, plain, read_json
+from .object_rag_evaluation import atomic_json, atomic_text, digest, plain, read_json
 
 QUESTION_VERSION = 1
 QUESTION_PROMPT = (
@@ -326,13 +328,86 @@ def validate_bank(bank):
     return bank
 
 
-def load_task_bank(path, root):
-    bank = validate_bank(read_json(path))
+_CASE_COLUMNS = (
+    'id', 'category', 'question', 'kind', 'profile', 'revision', 'source_md', 'tasks_json',
+    'task_id', 'task_object_id', 'task_content_digest', 'heading_path', 'representation',
+    'references', 'anchors', 'expected_facts',
+)
+_JSON_COLUMNS = ('task_id', 'heading_path', 'references', 'anchors', 'expected_facts')
+_CSV_COLUMNS = (*_CASE_COLUMNS, 'document', 'task_count', 'workbook', 'workbook_sha256')
+
+
+def write_task_bank_csv(bank, path):
+    """Publish one row per task, with JSON cells for structured reviewer metadata."""
+    validate_bank(bank)
+    documents = {(doc['source'], doc['profile']): doc for doc in bank['documents']}
     selection = bank.get('selection', {})
-    if selection.get('workbook') and file_sha256(Path(root)/selection['workbook']) != selection['workbook_sha256']:
+    stream = StringIO(newline='')
+    writer = csv.DictWriter(stream, fieldnames=_CSV_COLUMNS, lineterminator='\n')
+    writer.writeheader()
+    for case in bank['cases']:
+        row = {key: case[key] for key in _CASE_COLUMNS}
+        for key in _JSON_COLUMNS:
+            row[key] = json.dumps(row[key], ensure_ascii=False)
+        document = documents[case['tasks_json'], case['profile']]
+        writer.writerow(dict(row, document=json.dumps(document, ensure_ascii=False),
+                             task_count=bank['task_count'], workbook=selection.get('workbook', ''),
+                             workbook_sha256=selection.get('workbook_sha256', '')))
+    atomic_text(path, stream.getvalue())
+
+
+def _read_task_bank_csv(path):
+    cases, documents = [], {}
+    manifest = None
+    with path.open(encoding='utf-8-sig', newline='') as stream:
+        reader = csv.DictReader(stream, strict=True)
+        if sorted(reader.fieldnames or ()) != sorted(_CSV_COLUMNS):
+            raise ValueError(f'Invalid task question CSV columns: {path}')
+        for row in reader:
+            if None in row or None in row.values():
+                raise ValueError(f'Invalid task question CSV row ending on line {reader.line_num}: {path}')
+            case = {key: row[key] for key in _CASE_COLUMNS}
+            for key in _JSON_COLUMNS:
+                case[key] = json.loads(case[key])
+            cases.append(case)
+            document = json.loads(row['document'])
+            identity = document['source'], document['profile']
+            if documents.setdefault(identity, document) != document:
+                raise ValueError(f'Conflicting task document metadata: {identity}')
+            row_manifest = (int(row['task_count']), row['workbook'], row['workbook_sha256'])
+            if manifest is not None and row_manifest != manifest:
+                raise ValueError(f'Conflicting task bank metadata: {path}')
+            manifest = row_manifest
+    if manifest is None:
+        raise ValueError(f'Empty task question CSV: {path}')
+    task_count, workbook, workbook_sha256 = manifest
+    return dict(schema_version=1, complete=True, task_count=task_count, cases=cases,
+                documents=list(documents.values()),
+                selection=dict(workbook=workbook, workbook_sha256=workbook_sha256))
+
+
+def _task_source_path(root, source):
+    path = root / source
+    if not path.is_file():
+        # Resolve legacy source locations for hashing while retaining the saved case identity.
+        _, _, relative = source.partition('assets/')
+        if relative.startswith(('code-docs.4.0/', 'code-docs.5.0/')):
+            relocated = root / 'assets/SIASUN' / relative
+            if relocated.is_file():
+                return relocated
+    return path
+
+
+def load_task_bank(path, root):
+    """Load a published JSON or CSV bank and verify its workbook and task sources."""
+    path, root = Path(path), Path(root)
+    bank = _read_task_bank_csv(path) if path.suffix.lower() == '.csv' else read_json(path)
+    validate_bank(bank)
+    selection = bank.get('selection', {})
+    if selection.get('workbook') and file_sha256(root/selection['workbook']) != selection['workbook_sha256']:
         raise ValueError('Workbook changed; rerun the question notebook')
     for source, sha256 in {(case['tasks_json'], case['references'][0]['sha256']) for case in bank['cases']}:
-        if file_sha256(Path(root)/source) != sha256:
+        if file_sha256(_task_source_path(root, source)) != sha256:
             raise ValueError(f'Task source changed; rerun the question notebook: {source}')
     return bank
 

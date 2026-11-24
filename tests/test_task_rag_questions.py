@@ -208,12 +208,19 @@ def test_bank_rejects_missing_or_duplicate_task_coverage_and_changed_workbook(co
     author = questions.TaskQuestionAuthor(AuthorClient(), 'fake', 'fixture', root/'authored')
     selection = dict(workbook=workbook.name, workbook_sha256=questions.file_sha256(workbook))
     bank = asyncio.run(author.publish(cases, docs, root/'bank.json', selection=selection))['bank']
+    csv_path = root/'questions.csv'
+    questions.write_task_bank_csv(bank, csv_path)
+    csv_bank = questions.load_task_bank(csv_path, root)
+    assert csv_bank['cases'] == bank['cases']
+    assert csv_bank['documents'] == bank['documents']
+    assert csv_bank['selection'] == selection
     incomplete = deepcopy(bank); incomplete['cases'].pop(); incomplete['task_count'] -= 1
     with pytest.raises(ValueError, match='every selected'): questions.validate_bank(incomplete)
     duplicate = deepcopy(bank); duplicate['cases'][1] = dict(duplicate['cases'][0], id='different-id')
     with pytest.raises(ValueError, match='Duplicate source task'): questions.validate_bank(duplicate)
     workbook.write_bytes(workbook.read_bytes()+b'changed')
     with pytest.raises(ValueError, match='Workbook changed'): questions.load_task_bank(root/'bank.json', root)
+    with pytest.raises(ValueError, match='Workbook changed'): questions.load_task_bank(csv_path, root)
 
 
 def test_oversized_input_is_explicit_and_never_truncated(corpus):

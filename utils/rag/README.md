@@ -218,14 +218,14 @@ in the existing notebooks.
    complete `*_tasks.json` files in the selected corpus profiles.
 2. Run its authoring cells. `TaskQuestionAuthor.publish(...)` makes model calls,
    validates one question per selected task, and retains content-addressed retry
-   records. It publishes `db/task_rag_tests/question_with_tasks/bank.json` only
-   after every question succeeds. Rerun the cell to retry failures while keeping
-   the previous published bank.
+   records. The notebook publishes `bank.json` and `questions.csv` in
+   `db/task_rag_tests/question_with_tasks/` after every question succeeds.
+   Rerun the cell to retry failures while keeping the previous published bank.
 3. Open [05.application.rag.task.ipynb](../../nbs/05.application.rag.task.ipynb).
-   Set `SELECTED_CASE_IDS` to known case IDs for a smaller run, or leave it as
-   `None` for all cases. Keep `task_index_coverage` and `require_task_coverage` in
-   the index-opening cell: they detect missing documents/tasks/vectors and stale
-   task content before retrieval.
+   It loads `questions.csv` from that directory. Set `SELECTED_CASE_IDS` to
+   known case IDs for a smaller run, or leave it as `None` for all cases. Keep
+   `task_index_coverage` and `require_task_coverage` in the index-opening cell
+   to detect missing documents, tasks, vectors, and stale task content.
 4. Run the query-cache, retrieval, answer, and cleanup cells in order. The
    notebook uses `TaskRAG`, `TaskEvaluationRun`, and category reranking, with
    results and query caches beside the task bank. `TaskRAG` accepts only task

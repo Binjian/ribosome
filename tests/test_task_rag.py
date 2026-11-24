@@ -245,8 +245,12 @@ def test_notebook_configs_use_separate_deployment_hosts(monkeypatch):
         assert namespace['OLLAMA_EMBED_HOST'] == 'http://172.27.74.49:11434'
         assert namespace['OLLAMA_RAG_HOST'] == 'http://172.27.74.16:11434'
         assert namespace['OLLAMA_TRUST_ENV'] is False
-        assert namespace['BANK_PATH'] == root/'db/task_rag_tests/question_with_tasks/bank.json'
+        bank_dir = root/'db/task_rag_tests/question_with_tasks'
         if 'INDEX_DIR' in namespace:
+            assert namespace['BANK_PATH'] == bank_dir/'questions.csv'
             assert namespace['COLLECTION_NAME'] == 'task_embeddings'
             assert namespace['HOSTS'] == ['http://172.27.74.49:11434']
             assert '172.27.74.49-11434' in str(namespace['INDEX_DIR'])
+        else:
+            assert namespace['BANK_PATH'] == bank_dir/'bank.json'
+            assert namespace['CSV_PATH'] == bank_dir/'questions.csv'
