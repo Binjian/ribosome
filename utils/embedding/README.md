@@ -84,23 +84,24 @@ configured host to pass. Await preflight before submitting work.
 
 1. Open [05.application.embedding.object.ipynb](../../nbs/05.application.embedding.object.ipynb)
    with the project kernel and run its configuration cell.
-2. Review `EMBEDDING_MODE`. The current default is `"remaining"`, which reads
-   `*_semantics.json` recursively under `assets/SIASUN/office.remaining`.
-   `"object"` selects semantics files under `assets/SIASUN/code-docs.4.0/.md`
-   and `assets/SIASUN/code-docs.5.0/.md`. `"task"` selects
-   `*_tasks.json` there instead.
+2. Review `EMBEDDING_MODE`. The default `"all"` runs `"remaining"`,
+   `"object"`, and `"task"` in order. Remaining mode reads `*_semantics.json`
+   recursively under `assets/SIASUN/office.remaining`. Object mode reads
+   semantics files under `assets/SIASUN/code-docs.4.0/.md` and
+   `assets/SIASUN/code-docs.5.0/.md`. Task mode reads `*_tasks.json` from
+   those two code-docs folders.
 3. Review `OLLAMA_SERVER_MODE`: `"16"`, `"49"`, or the current default `"both"`.
    These select the explicit endpoints in
    [ollama_config.py](../../ribosome/ollama_config.py):
    `http://172.27.74.16:11434` and `http://172.27.74.49:11434`.
-4. Keep the intended existing `INDEX_DIR` and `FORCE_REBUILD=False`. Run discovery
-   and preflight. Discovery rejects missing folders or an empty selected input
-   pattern; preflight requires every selected server.
-5. Run the indexing cell and inspect its result rows. The status panel refreshes
+4. Check the selected index paths in `BATCH_CONFIGS` and use `FORCE_REBUILD=False`
+   to resume them. Discovery validates every selected input before a single
+   preflight checks all selected servers.
+5. Run the indexing cell and inspect results by mode. The status panel refreshes
    while an individual document's requests are in flight, not just between files.
 
 `ObjectEmbeddingIndex` writes a SQLite catalog at
-`INDEX_DIR/catalog.sqlite3` and vectors in `INDEX_DIR/chroma/`. The collection is
+`catalog.sqlite3` and vectors in `chroma/` inside each selected index directory. The collection is
 `object_summaries` for object/remaining modes and `task_embeddings` for task mode.
 For remaining mode, the index root is
 `db/object_embeddings/office.remaining/`; other modes use
@@ -114,13 +115,13 @@ worker limits do not. If the selected provider set or model changes, use the
 corresponding index instead of opening an incompatible vector space. Source
 semantics/task files and summary checkpoints are not rewritten by indexing.
 
-Changing `FORCE_REBUILD=True` in the notebook creates a separate timestamped
-index; it is an explicit fresh-index action, not part of normal resume.
+Changing `FORCE_REBUILD=True` in the notebook creates a fresh timestamped
+index for each selected mode and preserves previous indexes.
 
 ## Tutorial: add a notebook status panel to your own loop
 
-After the notebook has created `ollama_client`, `object_index`, and the selected
-`corpora`, the display accepts result dictionaries or `IndexingResult` objects.
+After the notebook has created `ollama_client`, `object_indexes`, and
+`discovered_batches`, the display accepts result dictionaries or `IndexingResult` objects.
 Use this Jupyter cell to replace the batch loop or to demonstrate an unchanged
 rerun against that existing index:
 
@@ -129,13 +130,16 @@ import asyncio
 from utils.embedding.embedding_progress import EmbeddingProgressDisplay
 
 pool = ollama_client
+mode = next(iter(object_indexes))
+index = object_indexes[mode]
+_, corpora = discovered_batches[mode]
 files = [file for _, corpus_files in corpora for file in corpus_files]
 report = []
 monitor = EmbeddingProgressDisplay(pool, total=len(files))
 
 for file in files:
     monitor.update(current_file=file, report=report)
-    task = asyncio.create_task(object_index.index_file(file))
+    task = asyncio.create_task(index.index_file(file))
     try:
         while not task.done():
             await asyncio.wait({task}, timeout=0.25)

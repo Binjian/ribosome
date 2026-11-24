@@ -1,11 +1,10 @@
 """Offline checks for the operational object-embedding notebook."""
 import ast
 import asyncio
-import hashlib
 import json
 import os
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import chromadb
 import pytest
@@ -21,6 +20,10 @@ NOTEBOOK = Path('nbs/05.application.embedding.object.ipynb')
 def code_with(marker):
     return next(cell.source for cell in read(NOTEBOOK, as_version=4).cells
                 if cell.cell_type == 'code' and marker in cell.source)
+
+
+def async_cell(marker):
+    return compile(code_with(marker), str(NOTEBOOK), 'exec', flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
 
 
 def helpers():
@@ -48,7 +51,7 @@ def test_notebook_is_valid_offline_and_all_cells_compile():
             assert '# | notest' in cell.source
 
 
-@pytest.mark.parametrize('mode', ['object', 'task', 'remaining'])
+@pytest.mark.parametrize('mode', ['object', 'task', 'remaining', 'all'])
 @pytest.mark.parametrize('server_mode,expected_hosts,host_directory', [
     ('16', ['http://172.27.74.16:11434'], '172.27.74.16-11434'),
     ('49', ['http://172.27.74.49:11434'], '172.27.74.49-11434'),
@@ -66,7 +69,7 @@ def test_configuration_reads_env_with_overrides_without_opening_clients(
     monkeypatch.setattr(chromadb, 'PersistentClient', lambda **kw: pytest.fail('Configuration opened an index'))
     with patch.dict(os.environ, {'PROJ_ROOT': str(tmp_path), 'OLLAMA_EMBED_MODEL': 'override-model'}, clear=True):
         namespace = {}
-        source = code_with('PROJ_ROOT = resolve_project_root()').replace('EMBEDDING_MODE = "remaining"', f'EMBEDDING_MODE = "{mode}"')
+        source = code_with('PROJ_ROOT = resolve_project_root()').replace('EMBEDDING_MODE = "all"', f'EMBEDDING_MODE = "{mode}"')
         source = source.replace('OLLAMA_SERVER_MODE = "both"', f'OLLAMA_SERVER_MODE = "{server_mode}"')
         exec(compile(source, str(NOTEBOOK), 'exec'), namespace)
         assert namespace['EMBED_MODEL'] == 'override-model'
@@ -76,20 +79,21 @@ def test_configuration_reads_env_with_overrides_without_opening_clients(
         assert namespace['headers'] == {'Authorization': 'Bearer fake-secret'}
         assert namespace['EMBEDDING_CONFIG'] == {'provider': 'ollama-pool', 'hosts': expected_hosts}
         siasun = tmp_path / 'assets/SIASUN'
-        expected_inputs = ([siasun / 'office.remaining'] if mode == 'remaining' else
-                           [siasun / 'code-docs.4.0/.md', siasun / 'code-docs.5.0/.md'])
-        assert namespace['INPUT_DIRS'] == expected_inputs
-        use_tasks = mode == 'task'
-        directory = 'task_embeddings' if use_tasks else 'object_embeddings'
-        index_root = tmp_path / 'db' / directory
-        if mode == 'remaining':
-            index_root /= 'office.remaining'
         assert namespace['EMBEDDING_MODE'] == mode
-        assert namespace['USE_TASKS'] is use_tasks
-        assert namespace['INPUT_PATTERN'] == ('*_tasks.json' if use_tasks else '*_semantics.json')
-        assert namespace['COLLECTION_NAME'] == ('task_embeddings' if use_tasks else 'object_summaries')
-        assert namespace['CATALOG_PATH'] == index_root / f'override-model-{host_directory}/catalog.sqlite3'
-        assert not namespace['INDEX_DIR'].exists()
+        expected_modes = ('remaining', 'object', 'task') if mode == 'all' else (mode,)
+        assert tuple(namespace['BATCH_CONFIGS']) == expected_modes
+        for batch_mode, batch in namespace['BATCH_CONFIGS'].items():
+            use_tasks = batch_mode == 'task'
+            root = tmp_path / 'db' / ('task_embeddings' if use_tasks else 'object_embeddings')
+            dirs = (siasun / 'code-docs.4.0/.md', siasun / 'code-docs.5.0/.md')
+            if batch_mode == 'remaining':
+                dirs = (siasun / 'office.remaining',)
+                root /= 'office.remaining'
+            assert batch == dict(input_dirs=dirs,
+                                 input_pattern='*_tasks.json' if use_tasks else '*_semantics.json',
+                                 collection_name='task_embeddings' if use_tasks else 'object_summaries',
+                                 index_dir=root / f'override-model-{host_directory}')
+            assert not batch['index_dir'].exists()
 
 
 def test_discovery_includes_nested_files_in_root_order_and_deduplicates(tmp_path):
@@ -161,7 +165,7 @@ def test_batch_indexes_all_valid_files_reports_failures_and_resumes(tmp_path):
             asyncio.run(namespace['embed_corpora'](corpora, index, repeated, progress=False))
             assert [row['status'] for row in repeated] == ['unchanged', 'failed', 'unchanged']
             assert len(provider.calls) == request_count
-            preview_code = code_with('def catalog_preview').split('\npreview_documents =')[0]
+            preview_code = code_with('def catalog_preview').split('\nfor mode, rows in results_by_mode.items():', 1)[0]
             exec(compile(preview_code, str(NOTEBOOK), 'exec'), namespace)
             preview = namespace['catalog_preview'](index, rows[0]['document_id'])
             assert [row['type'] for row in preview] == ['document', 'figure']
@@ -256,17 +260,17 @@ def test_preflight_checks_pool_and_closes_on_error(tmp_path, failure):
             calls.append(('close', None))
 
     hosts = ['http://172.27.74.49:11434', 'http://172.27.74.16:11434']
-    namespace.update(INPUT_DIRS=[tmp_path], OllamaEmbeddingPool=Pool,
-                     INPUT_PATTERN='*_tasks.json',
+    namespace.update(BATCH_CONFIGS={'task': dict(input_dirs=(tmp_path,), input_pattern='*_tasks.json')},
+                     OllamaEmbeddingPool=Pool,
                      OLLAMA_HOSTS=hosts, SERVER_CONCURRENCY=1, headers={},
                      REQUEST_TIMEOUT=300, REQUEST_RETRIES=2, QUARANTINE_SECONDS=30,
                      HEALTH_TIMEOUT=60, EMBED_MODEL='qwen3-embedding:8b')
-    code = compile(code_with('await ollama_client.check_models'), str(NOTEBOOK), 'exec',
-                   flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+    code = async_cell('await ollama_client.check_models')
     if failure:
         with pytest.raises(RuntimeError, match='remote model missing'):
             asyncio.run(eval(code, namespace))
         assert calls[-1] == ('close', None)
+        assert namespace['discovered_batches'] == {}
     else:
         asyncio.run(eval(code, namespace))
         assert calls[-1] == ('check_models', ('qwen3-embedding:8b', True))
@@ -275,7 +279,7 @@ def test_preflight_checks_pool_and_closes_on_error(tmp_path, failure):
     assert not (tmp_path / 'db').exists()
 
 
-def test_dotenv_hosts_do_not_change_default_remaining_configuration(tmp_path, monkeypatch):
+def test_dotenv_hosts_do_not_change_default_all_configuration(tmp_path, monkeypatch):
     (tmp_path / 'pyproject.toml').write_text('')
     (tmp_path / '.env').write_text('OLLAMA_EMBED_HOSTS=http://172.27.74.49:11434,http://172.27.74.16:11434\n')
     monkeypatch.syspath_prepend(str(tmp_path))
@@ -289,72 +293,79 @@ def test_dotenv_hosts_do_not_change_default_remaining_configuration(tmp_path, mo
         assert app['REQUEST_RETRIES'] == 2
         assert app['QUARANTINE_SECONDS'] == 30
         assert app['HEALTH_TIMEOUT'] == 60
-        assert app['EMBEDDING_MODE'] == 'remaining'
-        assert app['USE_TASKS'] is False
-        assert app['INPUT_PATTERN'] == '*_semantics.json'
-        assert app['COLLECTION_NAME'] == 'object_summaries'
-        assert app['INDEX_DIR'] == tmp_path / 'db/object_embeddings/office.remaining/qwen3-embedding-8b-172.27.74.16-11434--172.27.74.49-11434'
+        assert app['EMBEDDING_MODE'] == 'all'
+        assert tuple(app['BATCH_CONFIGS']) == ('remaining', 'object', 'task')
+        assert not (tmp_path / 'db').exists()
         assert app['FORCE_REBUILD'] is False
-        assert not app['INDEX_DIR'].exists()
 
 
-def test_modes_create_separate_collections_and_catalogs_and_resume(tmp_path):
+def test_all_modes_create_separate_collections_and_catalogs_and_resume(tmp_path):
     (tmp_path / 'pyproject.toml').write_text('')
-    folder = tmp_path / 'corpus'
-    folder.mkdir()
-    files = []
-    for suffix, kind in [('_semantics.json', 'table'), ('_tasks.json', 'task')]:
-        file = folder / f'manual{suffix}'
-        file.write_text(json.dumps({'summary': 'Document', 'objects': [
-            record(1, kind, 'Program'), record(2, 'figure', 'Figure'),
-        ]}))
-        files.append(file)
-    original_sources = {file: file.read_bytes() for file in files}
-    setup = code_with('object_index = ObjectEmbeddingIndex(').split('\nresults = []', 1)[0]
-    snapshots = []
+    app = helpers()
     with patch.dict(os.environ, {'PROJ_ROOT': str(tmp_path)}, clear=True):
-        for mode, kind, name in [('object', 'table', 'object_summaries'),
-                                 ('task', 'task', 'task_embeddings'),
-                                 ('remaining', 'table', 'object_summaries')]:
-            app = {}
-            config = code_with('PROJ_ROOT = resolve_project_root()').replace('EMBEDDING_MODE = "remaining"', f'EMBEDDING_MODE = "{mode}"')
-            exec(compile(config, str(NOTEBOOK), 'exec'), app)
-            exec(compile(code_with('def discover_semantics'), str(NOTEBOOK), 'exec'), app)
-            provider = Provider()
-            provider.hosts = app['OLLAMA_HOSTS']
-            app['ollama_client'] = provider
-            corpora = app['discover_semantics']([folder], pattern=app['INPUT_PATTERN'])
-            assert len(corpora[0][1]) == 1
-            assert corpora[0][1][0].name.endswith('_tasks.json' if mode == 'task' else '_semantics.json')
-            exec(compile(setup, str(NOTEBOOK), 'exec'), app)
-            index = app['object_index']
-            try:
-                assert index.collection.name == name
-                assert index.catalog_path == app['CATALOG_PATH']
-                assert not provider.calls
-                rows = []
-                asyncio.run(app['embed_corpora'](corpora, index, rows, progress=False))
-                assert rows[0]['status'] == 'indexed'
-                document = index.get_object(rows[0]['document_id'])
-                assert [index.get_object(identifier).type for identifier in document.children_ids] == [kind, 'figure']
-                assert index.collection.count() == 3
-                calls = len(provider.calls)
-                index.close()
-                exec(compile(setup, str(NOTEBOOK), 'exec'), app)
-                index = app['object_index']
-                repeated = []
-                asyncio.run(app['embed_corpora'](corpora, index, repeated, progress=False))
-                assert repeated[0]['status'] == 'unchanged'
-                assert len(provider.calls) == calls
-            finally:
-                index.close()
-            # Creating another mode must not write any previous mode's catalog.
-            for catalog, digest, collection in snapshots:
-                assert hashlib.sha256(catalog.read_bytes()).hexdigest() == digest
-                assert collection.count() == 3
-            snapshots.append((index.catalog_path, hashlib.sha256(index.catalog_path.read_bytes()).hexdigest(), index.collection))
-    assert len({catalog for catalog, _, _ in snapshots}) == 3
-    assert len({collection.id for _, _, collection in snapshots}) == 3
+        exec(compile(code_with('PROJ_ROOT = resolve_project_root()'), str(NOTEBOOK), 'exec'), app)
+    files_by_mode = {}
+    expected_kinds = {'remaining': 'table', 'object': 'table', 'task': 'task'}
+    for mode, batch in app['BATCH_CONFIGS'].items():
+        files_by_mode[mode] = []
+        for folder in batch['input_dirs']:
+            suffix = batch['input_pattern'].removeprefix('*')
+            file = semantics(folder / 'nested', 'manual', suffix=suffix)
+            file.write_text(json.dumps({'summary': 'Document', 'objects': [
+                record(1, expected_kinds[mode], 'Program'), record(2, 'figure', 'Figure'),
+            ]}))
+            files_by_mode[mode].append(file)
+    original_sources = {file: file.read_bytes() for files in files_by_mode.values() for file in files}
+    provider = Provider()
+    provider.hosts = app['OLLAMA_HOSTS']
+    provider.check_models = AsyncMock()
+    provider.aclose = AsyncMock()
+    provider.server_snapshots = lambda: [dict(host=host, health='healthy') for host in provider.hosts]
+    app.update(OllamaEmbeddingPool=lambda **kwargs: provider,
+               EmbeddingProgressDisplay=lambda *args, **kwargs: None)
+    indexing = async_cell('index = ObjectEmbeddingIndex(')
+    close = async_cell("close_embedding_indexes(globals().get('object_indexes', {}))\nfinally:")
+
+    async def scenario():
+        await eval(async_cell('await ollama_client.check_models'), app)
+        try:
+            assert not (tmp_path / 'db').exists()
+            await eval(indexing, app)
+            assert [row['mode'] for row in app['results']] == ['remaining', 'object', 'object', 'task', 'task']
+            assert {row['status'] for row in app['results']} == {'indexed'}
+            snapshots = {}
+            for mode, index in app['object_indexes'].items():
+                batch = app['BATCH_CONFIGS'][mode]
+                rows = app['results_by_mode'][mode]
+                assert [Path(row['semantics_file']) for row in rows] == files_by_mode[mode]
+                assert index.catalog_path == batch['index_dir'] / 'catalog.sqlite3'
+                assert index.collection.name == batch['collection_name']
+                assert index.collection.count() == 3 * len(rows)
+                for row in rows:
+                    document = index.get_object(row['document_id'])
+                    kinds = [index.get_object(identifier).type for identifier in document.children_ids]
+                    assert kinds == [expected_kinds[mode], 'figure']
+                snapshots[index.catalog_path] = index.catalog_path.read_bytes()
+            assert len(snapshots) == 3
+            assert len({index.collection.id for index in app['object_indexes'].values()}) == 3
+            assert len(provider.calls) == 9
+
+            await eval(indexing, app)
+            assert len(app['results']) == 5
+            assert {row['status'] for row in app['results']} == {'unchanged'}
+            assert len(provider.calls) == 9
+            assert {path: path.read_bytes() for path in snapshots} == snapshots
+            previews = []
+            app['display'] = previews.append
+            exec(compile(code_with('def catalog_preview'), str(NOTEBOOK), 'exec'), app)
+            assert len(previews) == 5
+        finally:
+            await eval(close, app)
+
+    asyncio.run(scenario())
+    provider.check_models.assert_awaited_once_with(app['EMBED_MODEL'], require_all=True)
+    provider.aclose.assert_awaited_once()
+    assert app['object_indexes'] == app['discovered_batches'] == {}
     assert {file: file.read_bytes() for file in original_sources} == original_sources
 
 
@@ -379,36 +390,30 @@ def test_notebook_preflight_and_indexing_send_summaries_to_both_servers(tmp_path
     monkeypatch.setattr(AsyncClient, 'embed', embed)
     app = helpers()
     with patch.dict(os.environ, {'PROJ_ROOT': str(tmp_path)}, clear=True):
-        exec(compile(code_with('PROJ_ROOT = resolve_project_root()'), str(NOTEBOOK), 'exec'), app)
-    preflight = compile(code_with('await ollama_client.check_models'), str(NOTEBOOK), 'exec',
-                        flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
-    setup = code_with('object_index = ObjectEmbeddingIndex(').split('\nresults = []', 1)[0]
+        source = code_with('PROJ_ROOT = resolve_project_root()').replace('EMBEDDING_MODE = "all"', 'EMBEDDING_MODE = "remaining"')
+        exec(compile(source, str(NOTEBOOK), 'exec'), app)
+    app['EmbeddingProgressDisplay'] = lambda *args, **kwargs: None
+    preflight = async_cell('await ollama_client.check_models')
+    indexing = async_cell('index = ObjectEmbeddingIndex(')
 
     async def scenario():
         await eval(preflight, app)
         try:
-            exec(compile(setup, str(NOTEBOOK), 'exec'), app)
-            index = app['object_index']
-            try:
-                rows = []
-                await app['embed_corpora'](app['corpora'], index, rows, progress=False)
-                assert rows[0]['status'] == 'indexed'
-                assert {host for host, _ in requests} == set(app['OLLAMA_HOSTS'])
-                assert {text for _, text in requests} == {'Document', 'Object'}
-                assert len(requests) == 2
-                repeated = []
-                await app['embed_corpora'](app['corpora'], index, repeated, progress=False)
-                assert repeated[0]['status'] == 'unchanged'
-                assert len(requests) == 2
-            finally:
-                index.close()
+            await eval(indexing, app)
+            assert [(row['mode'], row['status']) for row in app['results']] == [('remaining', 'indexed')]
+            assert {host for host, _ in requests} == set(app['OLLAMA_HOSTS'])
+            assert {text for _, text in requests} == {'Document', 'Object'}
+            assert len(requests) == 2
+            await eval(indexing, app)
+            assert [row['status'] for row in app['results']] == ['unchanged']
+            assert len(requests) == 2
         finally:
-            await app['ollama_client'].aclose()
+            await eval(async_cell("close_embedding_indexes(globals().get('object_indexes', {}))\nfinally:"), app)
 
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize('stale', ['selector', 'client', 'identity', 'concurrency'])
+@pytest.mark.parametrize('stale', ['selector', 'client', 'identity', 'concurrency', 'batches'])
 def test_indexing_rejects_stale_single_server_runtime_before_opening_database(tmp_path, monkeypatch, stale):
     (tmp_path / 'pyproject.toml').write_text('')
     app = {}
@@ -423,36 +428,39 @@ def test_indexing_rejects_stale_single_server_runtime_before_opening_database(tm
         provider.hosts = ['http://172.27.74.49:11434']
     elif stale == 'identity':
         app['EMBEDDING_CONFIG'] = {'provider': 'ollama-pool', 'hosts': ['http://172.27.74.49:11434']}
-    else:
+    elif stale == 'concurrency':
         app['EMBEDDING_CONCURRENCY'] = 4
+    else:
+        app['discovered_batches'] = {'remaining': (app['BATCH_CONFIGS']['remaining'], [])}
     monkeypatch.setattr(chromadb, 'PersistentClient', lambda **kw: pytest.fail('Opened a stale index'))
-    setup = code_with('object_index = ObjectEmbeddingIndex(').split('\nresults = []', 1)[0]
     with pytest.raises(RuntimeError, match='Stale embedding'):
-        exec(compile(setup, str(NOTEBOOK), 'exec'), app)
+        asyncio.run(eval(async_cell('index = ObjectEmbeddingIndex('), app))
     assert not (tmp_path / 'db').exists()
 
 
-@pytest.mark.parametrize('mode', ['object', 'task', 'remaining'])
+@pytest.mark.parametrize('mode', ['object', 'task', 'remaining', 'all'])
 def test_force_rebuild_uses_a_fresh_directory_only_for_selected_mode(tmp_path, mode):
     (tmp_path / 'pyproject.toml').write_text('')
     source = code_with('PROJ_ROOT = resolve_project_root()')
-    source = source.replace('EMBEDDING_MODE = "remaining"', f'EMBEDDING_MODE = "{mode}"')
+    source = source.replace('EMBEDDING_MODE = "all"', f'EMBEDDING_MODE = "{mode}"')
     source = source.replace('FORCE_REBUILD = False', 'FORCE_REBUILD = True')
-    directory = 'task_embeddings' if mode == 'task' else 'object_embeddings'
-    index_root = tmp_path / 'db' / directory
-    if mode == 'remaining':
-        index_root /= 'office.remaining'
-    old = index_root / 'qwen3-embedding-8b-172.27.74.16-11434--172.27.74.49-11434/catalog.sqlite3'
-    old.parent.mkdir(parents=True)
-    old.write_bytes(b'previous index')
+    roots = {'remaining': 'object_embeddings/office.remaining',
+             'object': 'object_embeddings', 'task': 'task_embeddings'}
+    basename = 'qwen3-embedding-8b-172.27.74.16-11434--172.27.74.49-11434'
+    old = {name: tmp_path / 'db' / directory / basename / 'catalog.sqlite3' for name, directory in roots.items()}
+    for path in old.values():
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b'previous index')
     with patch.dict(os.environ, {'PROJ_ROOT': str(tmp_path)}, clear=True):
         app = {}
         exec(compile(source, str(NOTEBOOK), 'exec'), app)
-    assert app['INDEX_DIR'].parent == old.parent.parent
-    assert app['INDEX_DIR'].name.startswith('qwen3-embedding-8b-172.27.74.16-11434--172.27.74.49-11434-')
-    assert app['CATALOG_PATH'] == app['INDEX_DIR'] / 'catalog.sqlite3'
-    assert not app['INDEX_DIR'].exists()
-    assert old.read_bytes() == b'previous index'
+    expected = tuple(roots) if mode == 'all' else (mode,)
+    assert tuple(app['BATCH_CONFIGS']) == expected
+    for name, batch in app['BATCH_CONFIGS'].items():
+        assert batch['index_dir'].parent == old[name].parent.parent
+        assert batch['index_dir'].name.startswith(f'{basename}-')
+        assert not batch['index_dir'].exists()
+    assert all(path.read_bytes() == b'previous index' for path in old.values())
 
 
 def test_host_environment_overrides_cannot_change_embedding_or_comparison_server(tmp_path):
