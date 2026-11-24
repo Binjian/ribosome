@@ -85,8 +85,9 @@ configured host to pass. Await preflight before submitting work.
 1. Open [05.application.embedding.object.ipynb](../../nbs/05.application.embedding.object.ipynb)
    with the project kernel and run its configuration cell.
 2. Review `EMBEDDING_MODE`. The current default is `"remaining"`, which reads
-   `assets/md.json.semantics.remaining/*_semantics.json` recursively. `"object"`
-   selects semantics files under the 4.0/5.0 corpus folders; `"task"` selects
+   `*_semantics.json` recursively under `assets/SIASUN/office.remaining`.
+   `"object"` selects semantics files under `assets/SIASUN/code-docs.4.0/.md`
+   and `assets/SIASUN/code-docs.5.0/.md`. `"task"` selects
    `*_tasks.json` there instead.
 3. Review `OLLAMA_SERVER_MODE`: `"16"`, `"49"`, or the current default `"both"`.
    These select the explicit endpoints in
@@ -102,7 +103,7 @@ configured host to pass. Await preflight before submitting work.
 `INDEX_DIR/catalog.sqlite3` and vectors in `INDEX_DIR/chroma/`. The collection is
 `object_summaries` for object/remaining modes and `task_embeddings` for task mode.
 For remaining mode, the index root is
-`db/object_embeddings/md.json.semantics.remaining/`; other modes use
+`db/object_embeddings/office.remaining/`; other modes use
 `db/object_embeddings/` or `db/task_embeddings/`. The final directory name includes
 the model and sorted selected host addresses.
 

@@ -60,8 +60,9 @@ def test_configuration_reads_env_with_overrides_without_opening_clients(
     (tmp_path / 'pyproject.toml').write_text('')
     (tmp_path / '.env').write_text('OLLAMA_EMBED_HOSTS=http://172.27.74.49:11434,http://from-file:11434\nOLLAMA_EMBED_MODEL=file-model\nOLLAMA_API_KEY=fake-secret\n')
     monkeypatch.syspath_prepend(str(tmp_path))
-    import ollama
-    monkeypatch.setattr(ollama, 'AsyncClient', lambda **kw: pytest.fail('Configuration opened a provider client'))
+    from utils.embedding import embedding_ollama_pool
+    monkeypatch.setattr(embedding_ollama_pool, 'AsyncClient',
+                        lambda **kw: pytest.fail('Configuration opened a provider client'))
     monkeypatch.setattr(chromadb, 'PersistentClient', lambda **kw: pytest.fail('Configuration opened an index'))
     with patch.dict(os.environ, {'PROJ_ROOT': str(tmp_path), 'OLLAMA_EMBED_MODEL': 'override-model'}, clear=True):
         namespace = {}
@@ -74,14 +75,15 @@ def test_configuration_reads_env_with_overrides_without_opening_clients(
         assert namespace['EMBEDDING_CONCURRENCY'] == 4 * len(expected_hosts)
         assert namespace['headers'] == {'Authorization': 'Bearer fake-secret'}
         assert namespace['EMBEDDING_CONFIG'] == {'provider': 'ollama-pool', 'hosts': expected_hosts}
-        expected_inputs = ([tmp_path / 'assets/md.json.semantics.remaining'] if mode == 'remaining' else
-                           [tmp_path / 'assets/code-docs.4.0/.md', tmp_path / 'assets/code-docs.5.0/.md'])
+        siasun = tmp_path / 'assets/SIASUN'
+        expected_inputs = ([siasun / 'office.remaining'] if mode == 'remaining' else
+                           [siasun / 'code-docs.4.0/.md', siasun / 'code-docs.5.0/.md'])
         assert namespace['INPUT_DIRS'] == expected_inputs
         use_tasks = mode == 'task'
         directory = 'task_embeddings' if use_tasks else 'object_embeddings'
         index_root = tmp_path / 'db' / directory
         if mode == 'remaining':
-            index_root /= 'md.json.semantics.remaining'
+            index_root /= 'office.remaining'
         assert namespace['EMBEDDING_MODE'] == mode
         assert namespace['USE_TASKS'] is use_tasks
         assert namespace['INPUT_PATTERN'] == ('*_tasks.json' if use_tasks else '*_semantics.json')
@@ -291,7 +293,7 @@ def test_dotenv_hosts_do_not_change_default_remaining_configuration(tmp_path, mo
         assert app['USE_TASKS'] is False
         assert app['INPUT_PATTERN'] == '*_semantics.json'
         assert app['COLLECTION_NAME'] == 'object_summaries'
-        assert app['INDEX_DIR'] == tmp_path / 'db/object_embeddings/md.json.semantics.remaining/qwen3-embedding-8b-172.27.74.16-11434--172.27.74.49-11434'
+        assert app['INDEX_DIR'] == tmp_path / 'db/object_embeddings/office.remaining/qwen3-embedding-8b-172.27.74.16-11434--172.27.74.49-11434'
         assert app['FORCE_REBUILD'] is False
         assert not app['INDEX_DIR'].exists()
 
@@ -361,7 +363,7 @@ def test_notebook_preflight_and_indexing_send_summaries_to_both_servers(tmp_path
     from utils.embedding.embedding_ollama_pool import HEALTH_CHECK_TEXT
 
     (tmp_path / 'pyproject.toml').write_text('')
-    semantics(tmp_path / 'assets/md.json.semantics.remaining', 'a')
+    semantics(tmp_path / 'assets/SIASUN/office.remaining/.md', 'a')
     requests = []
 
     async def show(self, model):
@@ -439,7 +441,7 @@ def test_force_rebuild_uses_a_fresh_directory_only_for_selected_mode(tmp_path, m
     directory = 'task_embeddings' if mode == 'task' else 'object_embeddings'
     index_root = tmp_path / 'db' / directory
     if mode == 'remaining':
-        index_root /= 'md.json.semantics.remaining'
+        index_root /= 'office.remaining'
     old = index_root / 'qwen3-embedding-8b-172.27.74.16-11434--172.27.74.49-11434/catalog.sqlite3'
     old.parent.mkdir(parents=True)
     old.write_bytes(b'previous index')
