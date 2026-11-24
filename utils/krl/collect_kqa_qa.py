@@ -22,8 +22,8 @@ PROFILE = collector.CollectionProfile(
     key="kqa",
     mode="智能问答",
     robot_model="intelligent_customer_service_robot",
-    questions=collector.ROOT / "assets/KQA/kqa_questions_1000.md",
-    output=collector.ROOT / "assets/KQA/kqa_qa_collected.md",
+    questions=collector.ROOT / "assets/KUKA/KQA/kqa_questions_1000.md",
+    output=collector.ROOT / "assets/KUKA/KQA/kqa_qa_collected.md",
     start=1,
     title="KQA智能问答采集",
     # Both frontend tabs use this endpoint, including 智能问答.

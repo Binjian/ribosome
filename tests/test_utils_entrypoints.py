@@ -39,8 +39,8 @@ def test_krl_defaults_still_point_to_corpus_in_repository():
     from utils.krl.collect_krl_qa import build_parser
 
     args = build_parser().parse_args([])
-    assert args.questions == ROOT / "assets/KRL/krl_questions_1000.md"
-    assert args.output == ROOT / "assets/KRL/krl_qa_collected.md"
+    assert args.questions == ROOT / "assets/KUKA/KRL/krl_questions_1000.md"
+    assert args.output == ROOT / "assets/KUKA/KRL/krl_qa_collected.md"
 
 
 def test_krl_direct_dry_run_loads_sibling_store_without_creating_outputs(tmp_path):

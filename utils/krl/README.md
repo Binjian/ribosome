@@ -19,7 +19,7 @@ pairs are reused across runs, and each output file holds up to 20 pairs.
 
 ## KRLU: collect KRL程序理解 pairs
 
-The [KRLU question bank](../../assets/KRLU/krlu_questions_1000.md) contains
+The [KRLU question bank](../../assets/KUKA/KRLU/krlu_questions_1000.md) contains
 1,000 Chinese program comprehension questions. Every question includes an original
 generated KRL sample, its assumptions, and targeted questions about its behavior.
 The bank covers data, control flow, subprograms, motion, coordinate transforms,
@@ -48,8 +48,8 @@ service's valid `Retry-After`. These settings carry through automatic
 restarts in the same command. The starting values are operating choices;
 the service's exact quota is unverified.
 
-KRLU starts at **0001** and reads `assets/KRLU/krlu_questions_1000.md`.
-Answers go to `assets/KRLU/krlu_qa_collected.md`, then
+KRLU starts at **0001** and reads `assets/KUKA/KRLU/krlu_questions_1000.md`.
+Answers go to `assets/KUKA/KRLU/krlu_qa_collected.md`, then
 `krlu_qa_collected_002.md`, and so on, with 20 pairs per file by default.
 The collector shares the account settings in `utils/krl/.env`, manual or automatic CAPTCHA,
 retries, concurrency, integrity checks, atomic publication, and ID-based resume
@@ -78,7 +78,7 @@ If the HTTPS connection or proxy tunnel fails before the stream POST is sent,
 the collector retries submission with the same trained project and question UUID.
 
 When a question exhausts its retries, KRLU records the ID, title, full prompt,
-and last failure reason in `assets/KRLU/krlu_qa_collected.failed.json` and moves
+and last failure reason in `assets/KUKA/KRLU/krlu_qa_collected.failed.json` and moves
 on. A custom `--output` gets its own `.failed.json` file beside the answer
 batches. Regular runs skip matching entries in that report, and `--dry-run`
 shows how many are in the selected range. `--retry-failed` selects only those
@@ -107,7 +107,7 @@ independent of KRLU.
 
 ## KQA: collect 智能问答 pairs
 
-The [KQA question bank](../../assets/KQA/kqa_questions_1000.md) contains 1,000
+The [KQA question bank](../../assets/KUKA/KQA/kqa_questions_1000.md) contains 1,000
 Chinese questions about KUKA robots: selection, installation, safety, operation,
 commissioning, maintenance, troubleshooting, communication, and application
 integration. It is a prompt inventory; answers are collected from the chatbot.
@@ -118,8 +118,8 @@ integration. It is a prompt inventory; answers are collected from the chatbot.
 .venv/bin/python utils/krl/collect_kqa_qa.py
 ```
 
-KQA starts at **0001** and reads `assets/KQA/kqa_questions_1000.md`. New answers
-go into `assets/KQA/kqa_qa_collected.md`, then `kqa_qa_collected_002.md`, and so
+KQA starts at **0001** and reads `assets/KUKA/KQA/kqa_questions_1000.md`. New answers
+go into `assets/KUKA/KQA/kqa_qa_collected.md`, then `kqa_qa_collected_002.md`, and so
 on, with 20 pairs per file by default. Rerunning skips completed IDs across all
 batches. KRL keeps its existing defaults, including starting at 0019.
 
@@ -179,7 +179,7 @@ services, and either manual CAPTCHA entry or the optional local OCR dependency.
 .venv/bin/python utils/krl/collect_krl_qa.py --dry-run
 ```
 
-The default input is `assets/KRL/krl_questions_1000.md`. Questions begin with
+The default input is `assets/KUKA/KRL/krl_questions_1000.md`. Questions begin with
 headings such as `## 0019 真空搬运`; the complete body under each heading is sent
 as the prompt. Numbered headings inside fenced code do not split a question.
 IDs must be unique, increasing, and have nonempty prompt bodies.
@@ -329,7 +329,7 @@ comparison (starting at zero), without printing answer text.
 
 On the first mismatch in each generation, the CLI also saves a private diagnostic
 JSON file beside the output in `.<output-stem>.diagnostics/`. For KQA, the default
-directory is `assets/KQA/.kqa_qa_collected.diagnostics/`. Each file contains the
+directory is `assets/KUKA/KQA/.kqa_qa_collected.diagnostics/`. Each file contains the
 raw `streamed_answer` and `saved_answer`, and is written with permissions `0600`.
 The writer does not add credentials, cookies, request headers, or session request
 payloads. These files remain separate from collected answers and never mark a
@@ -392,14 +392,14 @@ For a bounded session or a separate collection:
 ```sh
 .venv/bin/python utils/krl/collect_krl_qa.py --end 40
 .venv/bin/python utils/krl/collect_krl_qa.py \
-  --questions assets/KRL/krl_questions_1000.md \
-  --output assets/KRL/krl_qa_trial.md --start 19 --end 20
+  --questions assets/KUKA/KRL/krl_questions_1000.md \
+  --output assets/KUKA/KRL/krl_qa_trial.md --start 19 --end 20
 ```
 
 ## Output and resume rules
 
 For KRL, with either sequential or concurrent collection, the existing 18 pairs stay in
-`assets/KRL/krl_qa_collected.md`. Samples 0019 and
+`assets/KUKA/KRL/krl_qa_collected.md`. Samples 0019 and
 0020 fill that file; samples 0021–0040 go into `krl_qa_collected_002.md`, then
 0041–0060 into `_003.md`, and so on. A new collection beginning at 0019 instead
 holds 0019–0038 in its first file. The final batch can contain fewer than 20
@@ -458,8 +458,8 @@ the process exits or crashes.
 
 | Option | Default | Use |
 | --- | --- | --- |
-| `--questions` | `assets/KRL/krl_questions_1000.md` | Source question file. |
-| `--output` | `assets/KRL/krl_qa_collected.md` | First file in the output series. |
+| `--questions` | `assets/KUKA/KRL/krl_questions_1000.md` | Source question file. |
+| `--output` | `assets/KUKA/KRL/krl_qa_collected.md` | First file in the output series. |
 | `--username` | `KUKACENTER_ACCOUT` from the environment / `utils/krl/.env`, or built-in account | Override the login account. |
 | `--start` / `--end` | 19 / last source ID | Inclusive sample range. |
 | `--batch-size` | 20 | Maximum pairs per file. |
@@ -492,8 +492,8 @@ This read-only example can run from the repository root:
 from pathlib import Path
 from utils.krl.krl_collection_store import CollectionStore, parse_questions
 
-questions = parse_questions(Path("assets/KRL/krl_questions_1000.md"))
-store = CollectionStore(Path("assets/KRL/krl_qa_collected.md"), questions, batch_size=20)
+questions = parse_questions(Path("assets/KUKA/KRL/krl_questions_1000.md"))
+store = CollectionStore(Path("assets/KUKA/KRL/krl_qa_collected.md"), questions, batch_size=20)
 pending = store.pending(start=19)
 print(f"Saved: {len(store.completed_ids)}; pending: {len(pending)}")
 if pending:

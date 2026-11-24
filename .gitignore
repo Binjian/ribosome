@@ -204,13 +204,12 @@ cython_debug/
 # Private unverified chatbot response snapshots.
 .*.diagnostics/
 /ollama_logs.text
-/assets/*
-!/assets/KRLU/
-/assets/KRLU/*
-!/assets/KRLU/krlu_questions_1000.md
 /.vscode/
 /_proc/
 /chroma/
 /nbs/chroma/
 /_docs/
 /_proc/
+
+# Local corpora and generated assets, with an exception for the KRLU question bank.
+/assets/

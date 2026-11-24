@@ -48,8 +48,8 @@ def _project_responses(*, training=2, file_status=0, session_id="project-session
 
 def test_defaults_and_generated_bank_have_one_thousand_distinct_program_prompts():
     args = krlu.build_parser().parse_args([])
-    assert args.questions == ROOT / "assets/KRLU/krlu_questions_1000.md"
-    assert args.output == ROOT / "assets/KRLU/krlu_qa_collected.md"
+    assert args.questions == ROOT / "assets/KUKA/KRLU/krlu_questions_1000.md"
+    assert args.output == ROOT / "assets/KUKA/KRLU/krlu_qa_collected.md"
     assert args.start == 1
     assert krlu.PROFILE.robot_model is None
     assert krlu.PROFILE.stream_path == "/api/krl/stream"

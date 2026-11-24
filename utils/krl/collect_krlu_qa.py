@@ -28,8 +28,8 @@ PROFILE = collector.CollectionProfile(
     mode="KRL程序理解",
     # The project endpoint selects this mode; its payload has no robotModel.
     robot_model=None,
-    questions=collector.ROOT / "assets/KRLU/krlu_questions_1000.md",
-    output=collector.ROOT / "assets/KRLU/krlu_qa_collected.md",
+    questions=collector.ROOT / "assets/KUKA/KRLU/krlu_questions_1000.md",
+    output=collector.ROOT / "assets/KUKA/KRLU/krlu_qa_collected.md",
     start=1,
     title="KRLU程序理解问答采集",
     answer_path="/api/krl/selectQuestionInfo",

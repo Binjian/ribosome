@@ -15,7 +15,7 @@ from textwrap import dedent
 
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_OUTPUT = ROOT / "assets/KRLU/krlu_questions_1000.md"
+DEFAULT_OUTPUT = ROOT / "assets/KUKA/KRLU/krlu_questions_1000.md"
 
 
 @dataclass(frozen=True)

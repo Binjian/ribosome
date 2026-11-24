@@ -45,8 +45,8 @@ def _interrupted_stream(*chunks):
 
 def test_kqa_defaults_and_question_bank_are_complete_and_distinct():
     args = kqa.build_parser().parse_args([])
-    assert args.questions == ROOT / "assets/KQA/kqa_questions_1000.md"
-    assert args.output == ROOT / "assets/KQA/kqa_qa_collected.md"
+    assert args.questions == ROOT / "assets/KUKA/KQA/kqa_questions_1000.md"
+    assert args.output == ROOT / "assets/KUKA/KQA/kqa_qa_collected.md"
     assert args.start == 1
     assert args.recover_saved_answer is False
     assert kqa.PROFILE.robot_model == "intelligent_customer_service_robot"
@@ -59,7 +59,7 @@ def test_kqa_defaults_and_question_bank_are_complete_and_distinct():
     assert all(question.title and question.prompt.strip() for question in questions)
     krl_args = collector.build_parser().parse_args([])
     assert krl_args.start == 19
-    assert krl_args.output == ROOT / "assets/KRL/krl_qa_collected.md"
+    assert krl_args.output == ROOT / "assets/KUKA/KRL/krl_qa_collected.md"
     with pytest.raises(SystemExit):
         collector.build_parser().parse_args(["--recover-saved-answer"])
 
