@@ -9,9 +9,11 @@ import sqlite3
 
 import nbformat
 import pytest
+from tqdm.auto import tqdm
 
 from ribosome.rag.object import ObjectRAG, canonical
-from utils.rag.object_rag_evaluation import digest
+from utils.notebooks.notebook_cells import find_cell
+from utils.rag.object_rag_evaluation import QueryEmbeddingCache, atomic_text, digest, grouped_metrics
 from utils.rag.task_rag import (TaskRAG, TaskEvaluationRun, TASK_FIELDS, rerank_tasks,
                             task_case_metrics, task_index_coverage, require_task_coverage)
 
@@ -252,6 +254,49 @@ def test_new_notebooks_validate_and_compile(path):
             # Interactive runs may save valid execution counts and outputs.
     source = '\n'.join(c.source for c in notebook.cells)
     assert 'OLLAMA_RAG_HOST' in source and 'trust_env=OLLAMA_TRUST_ENV' in source
+
+
+def test_task_notebook_resumes_with_helpers_loaded_before_progress_support(rag):
+    class LegacyEmbeddingCache(QueryEmbeddingCache):
+        async def prepare(self, questions, *, batch_size=16):
+            return await super().prepare(questions, batch_size=batch_size)
+
+    class LegacyEvaluation(TaskEvaluationRun):
+        async def retrieve_cases(self, cases):
+            return await super().retrieve_cases(cases)
+
+        async def run(self, cases=None, *, concurrency=2):
+            return await super().run(cases, concurrency=concurrency)
+
+    app, saved_case, directory = rag
+    missing_case = dict(saved_case, id='missing', question='补充：' + saved_case['question'])
+    cases = [saved_case, missing_case]
+    evaluation = LegacyEvaluation(app, cases, directory/'results')
+    asyncio.run(evaluation.run_case(saved_case))
+    saved_path = evaluation.path(saved_case)
+    saved_bytes = saved_path.read_bytes()
+    embedder = app.embedder
+    query_cache = LegacyEmbeddingCache(embedder, app.embed_model, app.embedding_config,
+                                       app.dimension, directory/'vectors')
+    app.embedder = query_cache
+    setup = dict(cases=cases, evaluation=evaluation, query_cache=query_cache, tqdm=tqdm,
+                 display=lambda value: None, grouped_metrics=grouped_metrics, atomic_text=atomic_text,
+                 CONCURRENCY=2, ANSWER_PREVIEW_LIMIT=0)
+    path = 'nbs/05.application.rag.task.ipynb'
+    notebook = nbformat.read(path, as_version=4)
+
+    async def run_cell(name):
+        namespace = setup.copy()
+        source = find_cell(notebook, defines=name).source
+        await eval(compile(source, path, 'exec', flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT), namespace)
+        return namespace[name]
+
+    assert asyncio.run(run_cell('retrieval_metrics')).retrieval_complete.all()
+    assert asyncio.run(run_cell('metrics')).answer_complete.all()
+    assert embedder.calls[-1]['input'] == [missing_case['question']]
+    assert len(embedder.calls) == len(app.generator.calls) == 2
+    assert saved_path.read_bytes() == saved_bytes
+    assert (evaluation.directory/'metrics.csv').is_file()
 
 
 def test_task_answer_recovers_after_one_correction(rag):
