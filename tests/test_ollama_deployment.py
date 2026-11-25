@@ -10,6 +10,7 @@ import nbformat
 import pytest
 
 from ribosome.ollama_config import OLLAMA_EMBED_HOST, OLLAMA_RAG_HOST
+from utils.notebooks.notebook_cells import find_cell
 
 
 RAG_NOTEBOOKS = [Path('nbs') / name for name in [
@@ -60,7 +61,7 @@ def test_rag_service_constructs_clients_on_the_selected_servers(tmp_path, monkey
     (tmp_path / 'pyproject.toml').write_text('')
     with patch.dict(os.environ, dict(PROJ_ROOT=str(tmp_path)), clear=True):
         ns = {}
-        exec(nb.cells[2].source, ns)
+        exec(find_cell(nb, defines='INDEX_DIR').source, ns)
     directory = ns['INDEX_DIR']
     (directory / 'chroma').mkdir(parents=True)
     (directory / 'catalog.sqlite3').touch()
@@ -80,7 +81,7 @@ def test_rag_service_constructs_clients_on_the_selected_servers(tmp_path, monkey
         setups.append((args, kwargs))
         return SimpleNamespace()
     ns['ObjectRAG'] = app
-    exec(nb.cells[4].source, ns)
+    exec(find_cell(nb, defines=('app', 'embedding_client', 'generation_client')).source, ns)
     assert [c.host for c in clients] == [OLLAMA_EMBED_HOST, OLLAMA_RAG_HOST]
     assert all(c.trust_env is False for c in clients)
     args, kwargs = setups[0]

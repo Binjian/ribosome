@@ -27,7 +27,8 @@ def coverage_namespace():
     # Exercise legacy helpers against the moved banks without opening services.
     start = evaluation.cells.index(find_cell(evaluation, heading='## General-operation manual version tests'))
     end = evaluation.cells.index(find_cell(evaluation, heading='## CSV manual sampling tests'))
-    notebook.cells = notebook.cells[:-2] + evaluation.cells[start:end] + notebook.cells[-2:]
+    cleanup = notebook.cells.index(find_cell(notebook, heading='## Cleanup'))
+    notebook.cells[cleanup:cleanup] = evaluation.cells[start:end]
     ns = {'USE_PERSISTENT_EVALUATION': False}
     for name in ['rerank_by_category', 'COVERAGE_CASES', 'coverage_case_metrics',
                  'GENERAL_OPERATION_CASES', 'ARC_WELDING_CASES']:
