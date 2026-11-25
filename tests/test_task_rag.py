@@ -2,6 +2,7 @@
 import ast
 import asyncio
 from copy import deepcopy
+import inspect
 import json
 from pathlib import Path
 import sqlite3
@@ -182,6 +183,39 @@ def test_frozen_replay_resumption_metrics_and_identity(rag):
     with pytest.raises(sqlite3.OperationalError): app.connection.execute('CREATE TABLE forbidden(x)')
 
 
+def test_compatible_task_run_reuses_completed_answers_and_processes_missing_cases(rag, monkeypatch, capsys):
+    app, case, directory = rag
+    root = directory/'results'
+    missing = dict(case, id='missing')
+    settings = dict(rag_hosts=['replica-one', 'replica-two'], rag_think=False)
+    original_getsource = inspect.getsource
+    current_source = original_getsource(ObjectRAG)
+    previous_source = current_source + '\n# Previous implementation\n'
+    monkeypatch.setattr(TaskEvaluationRun, 'compatible_answer_implementations',
+                        {digest(current_source): (digest(previous_source),)})
+    with monkeypatch.context() as legacy:
+        legacy.setattr(inspect, 'getsource', lambda obj: previous_source if obj is ObjectRAG
+                       else original_getsource(obj))
+        saved = TaskEvaluationRun(app, [case, missing], root, settings=settings)
+        asyncio.run(saved.run_case(case))
+    previous_answer = saved.path(case).read_bytes()
+
+    resumed = TaskEvaluationRun(app, [missing, case], root, settings=settings)
+    assert resumed.directory == saved.directory
+    metrics = asyncio.run(resumed.run())
+    assert metrics.case_id.tolist() == ['missing', case['id']]
+    assert metrics.answer_complete.all()
+    assert len(app.generator.calls) == len(app.embedder.calls) == 2
+    assert saved.path(case).read_bytes() == previous_answer
+    assert 'Reusing 1 completed answers' in capsys.readouterr().out
+
+    changed = TaskEvaluationRun(app, [case], root, settings=dict(settings, rag_think=True))
+    assert changed.directory != saved.directory and changed.load(case) == {}
+    app.mapping = [*app.mapping, dict(key='new-manual', profile='4.0', category='arc_welding', revision='C-2')]
+    changed = TaskEvaluationRun(app, [case], root, settings=settings)
+    assert changed.directory != saved.directory and changed.load(case) == {}
+
+
 @pytest.mark.parametrize('error', [TimeoutError('fixture'), asyncio.CancelledError()])
 def test_task_replay_errors_and_cancellation_preserve_retrieval(rag, error):
     app, case, directory = rag
@@ -239,6 +273,8 @@ def test_notebook_configs_use_separate_deployment_hosts(monkeypatch):
     monkeypatch.setenv('OLLAMA_HOST', 'http://wrong-host:11434')
     monkeypatch.delenv('TASK_RAG_INDEX', raising=False)
     monkeypatch.delenv('TASK_RAG_INDEX_SERVER_MODE', raising=False)
+    monkeypatch.delenv('TASK_RAG_GENERATION_SERVER_MODE', raising=False)
+    monkeypatch.delenv('TASK_RAG_THINK', raising=False)
     monkeypatch.delenv('TASK_RAG_QUESTION_BANK', raising=False)
     for name in ('06.test.rag.object.question_with_tasks.ipynb', '05.application.rag.task.ipynb'):
         notebook = nbformat.read(root/'nbs'/name, as_version=4)
@@ -253,6 +289,8 @@ def test_notebook_configs_use_separate_deployment_hosts(monkeypatch):
             assert namespace['BANK_PATH'] == bank_dir/'sampled_questions.csv'
             assert namespace['COLLECTION_NAME'] == 'task_embeddings'
             assert namespace['HOSTS'] == ['http://172.27.74.16:11434', 'http://172.27.74.49:11434']
+            assert namespace['GENERATION_HOSTS'] == namespace['HOSTS']
+            assert namespace['THINK'] is False
             assert namespace['INDEX_DIR'].name.endswith('172.27.74.16-11434--172.27.74.49-11434')
         else:
             assert namespace['BANK_PATH'] == bank_dir/'bank.json'

@@ -160,6 +160,13 @@ def task_case_metrics(case, state, available_keys):
 
 class TaskEvaluationRun(CategoryEvaluationRun):
     replay_type = TaskEvidenceReplay
+    # The generic Object RAG refactor added unscoped retrieval and structured
+    # evidence. Task evaluation still uses a category and the same text context.
+    compatible_answer_implementations = {
+        'dc5eed3bfaa38cfbc605f090ff0af5d856ce222741ac4b8dc84a4ed022503f0e': (
+            '2329b39fced856f7e6ca6710ef5b1a9af2ff66e6b1cd2e103b520997ad298a57',
+        ),
+    }
 
     def implementation_identity(self):
         return dict(task_answer_version=TASK_ANSWER_VERSION,

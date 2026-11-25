@@ -407,6 +407,7 @@ def case_metrics(case, state, available_keys):
 
 class EvaluationRun:
     replay_type = EvidenceReplay
+    compatible_answer_implementations = {}
 
     def implementation_identity(self):
         return {}
@@ -435,6 +436,8 @@ class EvaluationRun:
         # Keep compatible legacy runs; a changed mapping gets its own namespace.
         if base_manifest and base_manifest.get('mapping_digest') != mapping_digest:
             identity['mapping_digest'] = mapping_digest
+        if self.compatible_answer_implementations:
+            identity = self._resume_identity(identity, mapping_digest)
         self.run_id = digest(identity)
         self.directory = Path(directory)/self.run_id[:16]
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -449,6 +452,31 @@ class EvaluationRun:
         self.states = {}
         if cases:
             self.register(cases)
+
+    def _resume_identity(self, identity, mapping_digest):
+        """Find a saved run from a known compatible implementation."""
+        previous = self.compatible_answer_implementations.get(digest(identity['answer_implementation']), ())
+        if not previous or (self.root_directory/digest(identity)[:16]/'run.json').exists():
+            return identity
+        for path in sorted(self.root_directory.glob('*/run.json')):
+            try:
+                manifest = read_json(path)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(manifest, dict) or manifest.get('mapping_digest') != mapping_digest:
+                continue
+            saved = manifest.get('identity')
+            if not isinstance(saved, dict) or digest(saved.get('answer_implementation')) not in previous:
+                continue
+            candidate = dict(identity, answer_implementation=saved['answer_implementation'])
+            if 'mapping_digest' in saved:
+                candidate['mapping_digest'] = mapping_digest
+            else:
+                candidate.pop('mapping_digest', None)
+            run_id = digest(candidate)
+            if run_id == digest(saved) == manifest.get('run_id') and path.parent.name == run_id[:16]:
+                return candidate
+        return identity
 
     def path(self, case):
         return self.directory/(case['id']+'-'+digest(case)[:12]+'.json')
@@ -524,19 +552,30 @@ class EvaluationRun:
     async def run(self, cases=None, *, concurrency=2):
         cases = self.cases if cases is None else cases
         self.register(cases)
+        rows = [None] * len(cases)
+        pending = []
+        for index, case in enumerate(cases):
+            state = self.load(case)
+            if state.get('retrieval_status') == state.get('answer_status') == 'complete':
+                rows[index] = self.case_metrics(case, state)
+            else:
+                pending.append((index, case))
+        print(f'Reusing {len(cases) - len(pending)} completed answers from {self.directory}. '
+              f'{len(pending)} cases to process.', flush=True)
         semaphore = asyncio.Semaphore(concurrency)
         completed = 0
 
-        async def work(case):
+        async def work(index, case):
             nonlocal completed
             async with semaphore:
                 state = await self.run_case(case)
+                rows[index] = self.case_metrics(case, state)
                 completed += 1
-                print(f'[{completed}/{len(cases)}] {case["id"]}: '
+                print(f'[{completed}/{len(pending)}] {case["id"]}: '
                       f'{state.get("retrieval_status")} / {state.get("answer_status", "not attempted")}', flush=True)
 
-        await asyncio.gather(*(work(case) for case in cases))
-        return self.metrics(cases)
+        await asyncio.gather(*(work(index, case) for index, case in pending))
+        return pd.DataFrame(rows)
 
     def metrics(self, cases=None):
         return pd.DataFrame([self.case_metrics(case, self.load(case))
