@@ -92,6 +92,7 @@ def rag(tmp_path, monkeypatch):
 def test_task_suffix_and_only_task_candidates_with_complete_repeated_content(rag):
     app, case, _ = rag
     assert canonical('assets/code-docs.4.0/.md/manual_tasks.json') == ('manual', '4.0')
+    assert canonical('assets/SIASUN/code-docs.4.0/.md/manual_tasks.json') == ('manual', '4.0')
     result = asyncio.run(app.retrieve(case['question'], case['category']))
     assert len(result['hits']) == 2
     assert all(h['record']['type'] == 'task' for h in result['hits'])
@@ -237,6 +238,8 @@ def test_notebook_configs_use_separate_deployment_hosts(monkeypatch):
     monkeypatch.setenv('PROJ_ROOT', str(root))
     monkeypatch.setenv('OLLAMA_HOST', 'http://wrong-host:11434')
     monkeypatch.delenv('TASK_RAG_INDEX', raising=False)
+    monkeypatch.delenv('TASK_RAG_INDEX_SERVER_MODE', raising=False)
+    monkeypatch.delenv('TASK_RAG_QUESTION_BANK', raising=False)
     for name in ('06.test.rag.object.question_with_tasks.ipynb', '05.application.rag.task.ipynb'):
         notebook = nbformat.read(root/'nbs'/name, as_version=4)
         config = next(c.source for c in notebook.cells if c.cell_type == 'code')
@@ -247,10 +250,10 @@ def test_notebook_configs_use_separate_deployment_hosts(monkeypatch):
         assert namespace['OLLAMA_TRUST_ENV'] is False
         bank_dir = root/'db/task_rag_tests/question_with_tasks'
         if 'INDEX_DIR' in namespace:
-            assert namespace['BANK_PATH'] == bank_dir/'questions.csv'
+            assert namespace['BANK_PATH'] == bank_dir/'sampled_questions.csv'
             assert namespace['COLLECTION_NAME'] == 'task_embeddings'
-            assert namespace['HOSTS'] == ['http://172.27.74.49:11434']
-            assert '172.27.74.49-11434' in str(namespace['INDEX_DIR'])
+            assert namespace['HOSTS'] == ['http://172.27.74.16:11434', 'http://172.27.74.49:11434']
+            assert namespace['INDEX_DIR'].name.endswith('172.27.74.16-11434--172.27.74.49-11434')
         else:
             assert namespace['BANK_PATH'] == bank_dir/'bank.json'
             assert namespace['CSV_PATH'] == bank_dir/'questions.csv'

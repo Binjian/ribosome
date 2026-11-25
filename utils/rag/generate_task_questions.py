@@ -19,7 +19,7 @@ from .rag_evaluation_samples import plain
 from .task_load_analysis_questions import load_analysis_candidates
 from .task_manual_question_candidates import manual_workflow_candidates
 from .task_program_question_candidates import additional_task_questions
-from .task_rag_questions import load_task_bank
+from .task_rag_questions import file_sha256, load_task_bank
 
 
 CORPORA = {'code-docs.4.0': '4.0', 'code-docs.5.0': '5.0'}
@@ -35,6 +35,53 @@ FIELDS = (
     'line_end', 'reference', 'evidence_type', *TASK_METADATA, 'kind', 'heading', 'source_sha256',
 )
 WORKFLOW_KINDS = {'procedure', 'prerequisite', 'instruction', 'workflow', 'program', 'configuration'}
+
+
+def load_sampled_task_cases(path, root):
+    """Check saved source references and adapt the sampled CSV for Task RAG."""
+    root = Path(root)
+    sources, task_hashes, cases = {}, {}, []
+    with Path(path).open(encoding='utf-8-sig', newline='') as stream:
+        reader = csv.DictReader(stream, strict=True)
+        if sorted(reader.fieldnames or ()) != sorted(FIELDS):
+            raise ValueError(f'Invalid sampled task question CSV columns: {path}')
+        for row in reader:
+            if None in row or None in row.values():
+                raise ValueError(f'Invalid sampled task question CSV row: {reader.line_num}')
+            source = row['source_md']
+            if source not in sources:
+                raw = (root / source).read_bytes()
+                sources[source] = sha256(raw).hexdigest(), raw.decode('utf-8-sig').splitlines()
+            checksum, lines = sources[source]
+            if checksum != row['source_sha256']:
+                raise ValueError(f'Markdown source changed: {source}')
+            start, end = int(row['line_start']), int(row['line_end'])
+            excerpt = '\n'.join(lines[start - 1:end])
+            source_text = plain(excerpt)
+            facts = row['reference'].splitlines()
+            evidence_type = row['evidence_type']
+            if (not 1 <= start <= end <= len(lines) or not facts
+                    or any(not fact or fact not in source_text for fact in facts)):
+                raise ValueError(f'Invalid evidence for {row["id"]}')
+            if evidence_type == 'task':
+                task_source = row['tasks_json']
+                if not all(row[key] for key in TASK_METADATA):
+                    raise ValueError(f'Missing task metadata for {row["id"]}')
+                if task_source not in task_hashes:
+                    task_hashes[task_source] = file_sha256(root / task_source)
+                if task_hashes[task_source] != row['task_source_sha256']:
+                    raise ValueError(f'Task source changed: {task_source}')
+            elif evidence_type != 'manual_workflow' or any(row[key] for key in TASK_METADATA):
+                raise ValueError(f'Invalid evidence type or task metadata for {row["id"]}')
+            case = {key: row[key] for key in ('id', 'category', 'question', 'profile', 'source_md',
+                    'kind', 'evidence_type', 'task_id', 'task_object_id', 'task_content_digest')}
+            cases.append(dict(case, heading_path=row['heading'].split(' / ') if row['heading'] else [],
+                              representation=evidence_type, anchors=[], expected_facts=facts,
+                              references=[dict(source=source, sha256=checksum, line_start=start,
+                                               line_end=end, excerpt=excerpt)]))
+    if not cases or len({case['id'] for case in cases}) != len(cases):
+        raise ValueError(f'Empty or duplicate sampled task cases: {path}')
+    return cases
 
 
 def corpus_path(value):

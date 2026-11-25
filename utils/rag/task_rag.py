@@ -1,12 +1,14 @@
 """Task-only retrieval and resumable evaluation over the existing object catalog."""
+import asyncio
 from copy import deepcopy
 import inspect
 import json
 import re
 
 from ribosome.rag.object import ObjectRAG, canonical
-from .object_rag_category_questions import CategoryEvaluationRun
+from .object_rag_category_questions import CategoryEvaluationRun, CategoryPromptGenerator
 from .object_rag_evaluation import EvidenceReplay, case_metrics, context_blocks, digest, expected_hit
+from .rag_evaluation_samples import plain
 
 TASK_ANSWER_VERSION = 1
 TASK_FIELDS = ('explanation', 'scenario', 'environment', 'procedure', 'parameters',
@@ -88,6 +90,34 @@ class TaskEvidenceReplay(EvidenceReplay, TaskRAG):
     """Replay saved retrieval while using the task answer contract."""
 
 
+class TaskPromptGenerator:
+    """Reuse identical requests within a batch and limit requests per replica."""
+
+    def __init__(self, clients, *, concurrency, think=None):
+        self.think = think
+        self.responses = {}
+        self.servers = asyncio.Queue()
+        slots = (concurrency + len(clients) - 1) // len(clients)
+        for client in clients:
+            generator = CategoryPromptGenerator(client)
+            for _ in range(slots):
+                self.servers.put_nowait(generator)
+
+    async def chat(self, **kwargs):
+        if self.think is not None:
+            kwargs['think'] = self.think
+        key = digest(kwargs)
+        if key in self.responses:
+            return self.responses[key]
+        server = await self.servers.get()
+        try:
+            if key not in self.responses:
+                self.responses[key] = await server.chat(**kwargs)
+            return self.responses[key]
+        finally:
+            self.servers.put_nowait(server)
+
+
 def task_hit(case, hit):
     record = hit['record']
     return (expected_hit(case, hit) and record.get('type') == 'task'
@@ -97,6 +127,23 @@ def task_hit(case, hit):
 def task_case_metrics(case, state, available_keys):
     metrics = case_metrics(case, state, available_keys)
     result = state.get('retrieval', {})
+    blocks = context_blocks(result)
+    evidence_type = case.get('evidence_type', 'task')
+    metrics.update(profile=case.get('profile'), evidence_type=evidence_type)
+    if evidence_type == 'manual_workflow':
+        expected_context = [
+            block.partition('\n')[2]
+            for hit in result.get('hits', []) if expected_hit(case, hit)
+            for _, block in blocks
+            if block.partition('\n')[0].endswith(' | ' + hit['record']['id'])
+            and hit['record']['source_file'] in block.partition('\n')[0]
+        ]
+        context_text = plain('\n'.join(expected_context))
+        metrics.update(expected_task_hit=None, expected_task_in_context=None, expected_task_hits=None,
+                       task_object_id=None,
+                       reference_facts_in_context=all(fact in context_text for fact in case['expected_facts']))
+        return metrics
+
     matching = [hit for hit in result.get('hits', []) if task_hit(case, hit)]
     supplied = []
     for hit in matching:
@@ -104,7 +151,7 @@ def task_case_metrics(case, state, available_keys):
         if digest(record['content']) == case['task_content_digest'] and any(
                block.partition('\n')[0].endswith(' | ' + record['id'])
                and record['content'] in block.partition('\n')[2]
-               for _, block in context_blocks(result)):
+               for _, block in blocks):
             supplied.append(hit)
     metrics.update(expected_task_hit=bool(matching), expected_task_in_context=bool(supplied),
                    expected_task_hits=len(matching), task_object_id=case['task_object_id'])
@@ -127,22 +174,54 @@ class TaskEvaluationRun(CategoryEvaluationRun):
         return task_case_metrics(case, state, self.available_keys)
 
 
+def bind_indexed_task_ids(app, cases):
+    """Resolve relocated object IDs using the original task ID and exact content."""
+    if not cases:
+        raise ValueError('Select at least one task question')
+    records, docs, _ = app.snapshot(cases[0]['category'], all_categories=True)
+    targets = {}
+    for (generation, _), (record, _) in records.items():
+        manual = docs.get((generation, record['document_id']))
+        if manual and record['type'] == 'task':
+            key = (manual['key'], manual['profile'], str(record['source_id']), digest(record['content']))
+            targets.setdefault(key, set()).add(record['id'])
+
+    resolved = []
+    for case in cases:
+        if case.get('task_object_id'):
+            key = (canonical(case['source_md'])[0], case['profile'],
+                   str(case['task_id']), case['task_content_digest'])
+            if len(matches := targets.get(key, ())) == 1:
+                indexed_id, = matches
+                if indexed_id != case['task_object_id']:
+                    case = dict(case, task_object_id=indexed_id, sampled_task_object_id=case['task_object_id'])
+        resolved.append(case)
+    return resolved
+
+
 def task_index_coverage(app, cases):
     """Check selected targets without changing retrieval eligibility or the index."""
     if not cases:
         raise ValueError('Select at least one task question')
     records, docs, _ = app.snapshot(cases[0]['category'], all_categories=True)
+    manuals = {(manual['key'], manual['profile']) for manual in docs.values()}
+    tasks_by_manual = {}
+    for (generation, _), (record, vector) in records.items():
+        manual = docs.get((generation, record['document_id']))
+        if manual and record['type'] == 'task':
+            key = manual['key'], manual['profile']
+            tasks_by_manual.setdefault(key, []).append((record, vector))
     rows = []
     for case in cases:
-        documents = {key for key, manual in docs.items()
-                     if manual['key'] == canonical(case['source_md'])[0]
-                     and manual['profile'] == case['profile']}
-        matches = [(record, vector) for (generation, _), (record, vector) in records.items()
-                   if (generation, record['document_id']) in documents
-                   and record['id'] == case['task_object_id'] and record['type'] == 'task']
+        key = canonical(case['source_md'])[0], case['profile']
+        manual_workflow = case.get('evidence_type') == 'manual_workflow'
+        matches = [(record, vector) for record, vector in tasks_by_manual.get(key, ())
+                   if manual_workflow or record['id'] == case['task_object_id']]
         status = 'ready'
-        if not documents:
+        if key not in manuals:
             status = 'missing_document'
+        elif manual_workflow:
+            status = 'ready' if any(vector for _, vector in matches) else 'no_task_vectors'
         elif not matches:
             status = 'missing_task'
         elif any(digest(record['content']) != case['task_content_digest'] for record, _ in matches):
@@ -155,7 +234,7 @@ def task_index_coverage(app, cases):
 
 
 def require_task_coverage(rows):
-    failures = [row for row in rows if row['status'] != 'ready']
+    failures = [row for row in rows if row['status'] not in ('ready', 'no_task_vectors')]
     if failures:
         raise ValueError(f'{len(failures)} selected tasks are not ready in task_embeddings; '
                          'complete or refresh the task index with the embedding notebook, then retry')
