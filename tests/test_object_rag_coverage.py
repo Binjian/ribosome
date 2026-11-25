@@ -2,12 +2,14 @@
 import ast
 import asyncio
 from collections import Counter
+from contextlib import closing
 from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
 import random
 import re
+import sqlite3
 from types import SimpleNamespace
 import xml.etree.ElementTree as ET
 import zipfile
@@ -33,7 +35,25 @@ def coverage_namespace():
     for name in ['rerank_by_category', 'COVERAGE_CASES', 'coverage_case_metrics',
                  'GENERAL_OPERATION_CASES', 'ARC_WELDING_CASES']:
         exec(find_cell(notebook, defines=name).source, ns)
+    exec(find_cell(evaluation, defines='run_coverage_answers').source, ns)
     return notebook, ns
+
+
+@pytest.fixture
+def coverage_application():
+    with closing(sqlite3.connect(':memory:')) as connection:
+        connection.executescript('CREATE TABLE active_documents (document_id TEXT, generation_id TEXT);'
+                                 'CREATE TABLE settings (key TEXT, value TEXT);')
+
+        def create(retrieve, generator, categories):
+            return SimpleNamespace(
+                connection=connection, categories=categories, retrieve=retrieve,
+                snapshot=lambda category, **options: ({}, {}, dict(indexed=[], missing=[])),
+                generator=generator, rag_model='test', embed_model='test-embed', embedding_config={},
+                max_context_chars=24000, max_output_tokens=128,
+            )
+
+        yield create
 
 
 def test_every_category_and_both_manual_subsection_layouts_are_covered():
@@ -136,7 +156,8 @@ def test_coverage_metrics_require_matching_revision_section_and_complete_alarm_c
     assert not score(case, missing_section)['expected_section_hit']
 
 
-def test_batch_continues_after_failures_replays_evidence_and_does_not_leak_reference_answers():
+def test_batch_continues_after_failures_replays_evidence_and_does_not_leak_reference_answers(
+        tmp_path, coverage_application):
     notebook, ns = coverage_namespace()
     wanted = ['category_arc_welding', 'category_fds',
               'general_40_9_1_1_single_output', 'general_50_alarm_6035']
@@ -165,17 +186,18 @@ def test_batch_continues_after_failures_replays_evidence_and_does_not_leak_refer
                 scenario='', environment='', expected_result='', code='', instruction_statement='',
                 language='', manual='', citations=[]))))
 
-    ns.update(coverage_cases=cases, COVERAGE_TOP_K=8, INSPECT_CASE_ID=cases[0]['id'],
+    app = coverage_application(retrieve, Generator(), {'arc_welding': 'Arc welding'})
+    ns.update(PROJ_ROOT=tmp_path, coverage_cases=cases, COVERAGE_TOP_K=8, INSPECT_CASE_ID=cases[0]['id'],
               retrieve=retrieve, display=lambda value: displayed.append(value),
-              app=SimpleNamespace(retrieve=retrieve, generator=Generator(), rag_model='test', max_output_tokens=128))
+              app=app)
 
-    async def run():
+    async def run(namespace):
         for name in ['coverage_retrieval_metrics', 'coverage_answer_metrics']:
             cell = find_cell(notebook, defines=name)
             await eval(compile(cell.source, str(NOTEBOOK), 'exec',
-                               flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT), ns)
+                               flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT), namespace)
 
-    asyncio.run(run())
+    asyncio.run(run(ns))
     assert retrieved == wanted  # Generation does not retrieve or embed a second time.
     assert len(generated) == 3
     assert 'category_fds' in ns['coverage_retrieval_errors']
@@ -185,8 +207,20 @@ def test_batch_continues_after_failures_replays_evidence_and_does_not_leak_refer
     assert 'Stored summary' in failed['retrieved_summary']
     assert any('Stored summary' in getattr(value, 'data', '') for value in displayed)
 
+    completed = ns['coverage_evaluation'].path(cases[0])
+    before = completed.read_bytes()
+    _, resumed = coverage_namespace()
+    resumed.update(PROJ_ROOT=tmp_path, coverage_cases=cases, COVERAGE_TOP_K=8, INSPECT_CASE_ID=cases[0]['id'],
+                   display=lambda value: None, app=app)
+    retrieved.clear()
+    generated.clear()
+    asyncio.run(run(resumed))
+    assert retrieved == ['category_fds']
+    assert len(generated) == 1 and cases[2]['question'] in generated[0]
+    assert completed.read_bytes() == before
 
-def test_category_and_manual_sections_keep_separate_selections_top_k_and_results():
+
+def test_category_and_manual_sections_keep_separate_selections_top_k_and_results(tmp_path, coverage_application):
     notebook, ns = coverage_namespace()
     cases = ns['COVERAGE_CASES'] + ns['GENERAL_OPERATION_CASES'] + ns['ARC_WELDING_CASES']
     retrieval_calls, generation_calls = [], []
@@ -205,10 +239,8 @@ def test_category_and_manual_sections_keep_separate_selections_top_k_and_results
                 language='', manual='', citations=[]))))
 
     categories = {case['category']: case['category'] for case in cases}
-    ns.update(display=lambda value: None,
-              app=SimpleNamespace(categories=categories, retrieve=retrieve,
-                                  snapshot=lambda category: (None, None, dict(indexed=[], missing=[])),
-                                  generator=Generator(), rag_model='test', max_output_tokens=128))
+    ns.update(PROJ_ROOT=tmp_path, display=lambda value: None,
+              app=coverage_application(retrieve, Generator(), categories))
 
     def execute(name, *replacements):
         source = find_cell(notebook, defines=name).source

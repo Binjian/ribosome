@@ -34,6 +34,15 @@ def digest(value):
                                     separators=(',', ':')).encode()).hexdigest()
 
 
+# Generic RAG added unscoped retrieval and structured evidence. Category-scoped
+# evaluations still rank the same candidates and generate from the same text.
+CATEGORY_SCOPED_ANSWER_COMPATIBILITY = {
+    'dc5eed3bfaa38cfbc605f090ff0af5d856ce222741ac4b8dc84a4ed022503f0e': (
+        '2329b39fced856f7e6ca6710ef5b1a9af2ff66e6b1cd2e103b520997ad298a57',
+    ),
+}
+
+
 def atomic_text(path, value):
     """Replace a result only after its complete, flushed text is on disk."""
     path = Path(path)
@@ -436,8 +445,10 @@ class EvaluationRun:
         # Keep compatible legacy runs; a changed mapping gets its own namespace.
         if base_manifest and base_manifest.get('mapping_digest') != mapping_digest:
             identity['mapping_digest'] = mapping_digest
-        if self.compatible_answer_implementations:
-            identity = self._resume_identity(identity, mapping_digest)
+        compatible = list(self._compatible_identities(identity, mapping_digest))
+        if compatible and not (self.root_directory/digest(identity)[:16]/'run.json').exists():
+            identity = compatible.pop(0)
+        self.compatible_run_ids = [digest(saved) for saved in compatible]
         self.run_id = digest(identity)
         self.directory = Path(directory)/self.run_id[:16]
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -453,11 +464,11 @@ class EvaluationRun:
         if cases:
             self.register(cases)
 
-    def _resume_identity(self, identity, mapping_digest):
-        """Find a saved run from a known compatible implementation."""
+    def _compatible_identities(self, identity, mapping_digest):
+        """Find saved runs from known compatible implementations."""
         previous = self.compatible_answer_implementations.get(digest(identity['answer_implementation']), ())
-        if not previous or (self.root_directory/digest(identity)[:16]/'run.json').exists():
-            return identity
+        if not previous:
+            return
         for path in sorted(self.root_directory.glob('*/run.json')):
             try:
                 manifest = read_json(path)
@@ -475,16 +486,30 @@ class EvaluationRun:
                 candidate.pop('mapping_digest', None)
             run_id = digest(candidate)
             if run_id == digest(saved) == manifest.get('run_id') and path.parent.name == run_id[:16]:
-                return candidate
-        return identity
+                yield candidate
 
     def path(self, case):
         return self.directory/(case['id']+'-'+digest(case)[:12]+'.json')
 
-    def load(self, case):
-        state = read_json(self.path(case), {})
-        if state and (state.get('case_digest') != digest(case) or state.get('run_id') != self.run_id):
+    def _read_case(self, path, case_digest, run_id):
+        state = read_json(path, {})
+        if state and (state.get('case_digest') != case_digest or state.get('run_id') != run_id):
             raise ValueError('Saved case identity mismatch; previous output preserved')
+        return state
+
+    def load(self, case):
+        path, case_digest = self.path(case), digest(case)
+        state = self._read_case(path, case_digest, self.run_id)
+        # A partial run under the current implementation can coexist with a
+        # fuller legacy run. Reuse whole states so answers keep their evidence.
+        for run_id in self.compatible_run_ids:
+            if state.get('retrieval_status') == state.get('answer_status') == 'complete':
+                break
+            candidate = self.root_directory/run_id[:16]/path.name
+            saved = self._read_case(candidate, case_digest, run_id)
+            if saved.get('retrieval_status') == 'complete' and (
+                    state.get('retrieval_status') != 'complete' or saved.get('answer_status') == 'complete'):
+                state = dict(saved, run_id=self.run_id)
         self.states[case['id']] = state
         return state
 
@@ -560,8 +585,8 @@ class EvaluationRun:
                 rows[index] = self.case_metrics(case, state)
             else:
                 pending.append((index, case))
-        print(f'Reusing {len(cases) - len(pending)} completed answers from {self.directory}. '
-              f'{len(pending)} cases to process.', flush=True)
+        print(f'Reusing {len(cases) - len(pending)} completed answers. '
+              f'{len(pending)} cases to process in {self.directory}.', flush=True)
         semaphore = asyncio.Semaphore(concurrency)
         completed = 0
 

@@ -2,6 +2,7 @@
 import asyncio
 from copy import deepcopy
 import hashlib
+import inspect
 import json
 from pathlib import Path
 import sqlite3
@@ -10,6 +11,7 @@ from types import SimpleNamespace
 import nbformat
 import pytest
 
+from ribosome.rag.object import ObjectRAG
 from utils.rag.object_rag_evaluation import (
     EvaluationRun, QueryEmbeddingCache, atomic_json, case_metrics, csv_rows, expected_hit,
     plain, read_json, sample_units, source_key, source_units, compatible_review, review_input, review_text, digest, cache_readonly_snapshots,
@@ -86,6 +88,45 @@ def test_replay_persistence_and_case_config_index_isolation(experiment):
     x.app.rag_model = 'fake'
     x.app.connection.execute('UPDATE active_documents SET generation_id="new"')
     assert EvaluationRun(x.app, [x.case], x.directory).directory != run.directory
+
+
+def test_partial_current_run_reuses_compatible_answers_and_retrieval(experiment, monkeypatch):
+    class ScopedEvaluation(EvaluationRun):
+        pass
+
+    x = experiment
+    legacy_answer = x.case
+    legacy_retrieval = dict(x.case, id='legacy-retrieval')
+    current_answer = dict(x.case, id='current-answer')
+    missing = dict(x.case, id='missing')
+    cases = [legacy_answer, legacy_retrieval, current_answer, missing]
+    getsource = inspect.getsource
+    current_source = getsource(ObjectRAG)
+    legacy_source = current_source + '\n# Compatible earlier implementation\n'
+    with monkeypatch.context() as legacy:
+        legacy.setattr(inspect, 'getsource', lambda obj: legacy_source if obj is ObjectRAG
+                        else getsource(obj))
+        previous = ScopedEvaluation(x.app, cases, x.directory)
+        asyncio.run(previous.run_case(legacy_answer))
+        asyncio.run(previous.retrieve_case(legacy_retrieval))
+
+    current = ScopedEvaluation(x.app, cases, x.directory)
+    asyncio.run(current.retrieve_case(legacy_answer))
+    asyncio.run(current.run_case(current_answer))
+    preserved = {path: path.read_bytes() for path in (
+        previous.path(legacy_answer), previous.path(legacy_retrieval),
+        current.path(legacy_answer), current.path(current_answer),
+    )}
+    ScopedEvaluation.compatible_answer_implementations = {digest(current_source): (digest(legacy_source),)}
+    resumed = ScopedEvaluation(x.app, cases, x.directory)
+    assert resumed.directory == current.directory
+    x.counts.update(retrieval=0, generation=0)
+    metrics = asyncio.run(resumed.run())
+    assert metrics.answer_complete.all()
+    assert metrics.case_id.tolist() == [case['id'] for case in cases]
+    assert x.counts == dict(retrieval=1, generation=2)
+    assert all(path.read_bytes() == value for path, value in preserved.items())
+    assert current.load(legacy_retrieval)['answer_status'] == 'complete'
 
 
 @pytest.mark.parametrize('error', [RuntimeError('generation failed'), asyncio.CancelledError()])
