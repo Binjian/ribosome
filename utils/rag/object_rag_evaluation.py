@@ -23,6 +23,7 @@ import time
 
 from bs4 import BeautifulSoup
 import pandas as pd
+from tqdm.auto import tqdm
 from ribosome.rag.object import ObjectRAG, canonical
 
 SEED = 20261029
@@ -246,19 +247,31 @@ class QueryEmbeddingCache:
         self.validate(vector)
         atomic_json(self.path(question), dict(identity=self.identity, question=question, embedding=vector))
 
-    async def prepare(self, questions, *, batch_size=16):
-        pending = [q for q in dict.fromkeys(questions) if self.load(q) is None]
-        for start in range(0, len(pending), batch_size):
-            batch = pending[start:start+batch_size]
-            response = await self.client.embed(model=self.model, input=batch)
-            vectors = response['embeddings']
-            if len(vectors) != len(batch):
-                raise ValueError('Embedding response count mismatch')
-            for vector in vectors:
-                self.validate(vector)
-            for question, vector in zip(batch, vectors):
-                self.save(question, vector)
-            print(f'Query vectors [{min(start+len(batch),len(pending))}/{len(pending)}]', flush=True)
+    async def prepare(self, questions, *, batch_size=16, progress=None):
+        questions = list(dict.fromkeys(questions))
+        pending = []
+        with tqdm(total=len(questions), desc=progress, unit='query',
+                  disable=progress is None or not questions) as bar:
+            bar.set_postfix_str('checking cache')
+            for question in questions:
+                if self.load(question) is None:
+                    pending.append(question)
+                else:
+                    bar.update()
+            bar.set_postfix_str(f'{len(questions) - len(pending)} reused')
+            for start in range(0, len(pending), batch_size):
+                batch = pending[start:start+batch_size]
+                response = await self.client.embed(model=self.model, input=batch)
+                vectors = response['embeddings']
+                if len(vectors) != len(batch):
+                    raise ValueError('Embedding response count mismatch')
+                for vector in vectors:
+                    self.validate(vector)
+                for question, vector in zip(batch, vectors):
+                    self.save(question, vector)
+                    bar.update()
+                if progress is None:
+                    print(f'Query vectors [{min(start+len(batch),len(pending))}/{len(pending)}]', flush=True)
 
     async def embed(self, *, model, input):
         if model != self.model or not isinstance(input, str):
@@ -536,11 +549,13 @@ class EvaluationRun:
             self.save(case, state)
         return state
 
-    async def retrieve_cases(self, cases):
+    async def retrieve_cases(self, cases, *, progress=None):
         self.register(cases)
-        for case in cases:
-            await self.retrieve_case(case)
-        return self.metrics(cases)
+        rows = []
+        with tqdm(cases, desc=progress, unit='case', disable=progress is None) as bar:
+            for case in bar:
+                rows.append(self.case_metrics(case, await self.retrieve_case(case)))
+        return pd.DataFrame(rows)
 
     def register(self, cases):
         bank = {c['id']: c for c in self.cases}
@@ -574,32 +589,41 @@ class EvaluationRun:
             self.save(case, state)
         return state
 
-    async def run(self, cases=None, *, concurrency=2):
+    async def run(self, cases=None, *, concurrency=2, progress=None):
         cases = self.cases if cases is None else cases
         self.register(cases)
         rows = [None] * len(cases)
         pending = []
-        for index, case in enumerate(cases):
-            state = self.load(case)
-            if state.get('retrieval_status') == state.get('answer_status') == 'complete':
-                rows[index] = self.case_metrics(case, state)
-            else:
-                pending.append((index, case))
-        print(f'Reusing {len(cases) - len(pending)} completed answers. '
-              f'{len(pending)} cases to process in {self.directory}.', flush=True)
-        semaphore = asyncio.Semaphore(concurrency)
-        completed = 0
+        with tqdm(total=len(cases), desc=progress, unit='case', disable=progress is None) as bar:
+            bar.set_postfix_str('checking checkpoints')
+            for index, case in enumerate(cases):
+                state = self.load(case)
+                if state.get('retrieval_status') == state.get('answer_status') == 'complete':
+                    rows[index] = self.case_metrics(case, state)
+                    bar.update()
+                else:
+                    pending.append((index, case))
+            reused = len(cases) - len(pending)
+            bar.set_postfix_str(f'{reused} reused')
+            if progress is None:
+                print(f'Reusing {reused} completed answers. '
+                      f'{len(pending)} cases to process in {self.directory}.', flush=True)
+            semaphore = asyncio.Semaphore(concurrency)
+            completed = 0
 
-        async def work(index, case):
-            nonlocal completed
-            async with semaphore:
-                state = await self.run_case(case)
-                rows[index] = self.case_metrics(case, state)
-                completed += 1
-                print(f'[{completed}/{len(pending)}] {case["id"]}: '
-                      f'{state.get("retrieval_status")} / {state.get("answer_status", "not attempted")}', flush=True)
+            async def work(index, case):
+                nonlocal completed
+                async with semaphore:
+                    state = await self.run_case(case)
+                    rows[index] = self.case_metrics(case, state)
+                    bar.update()
+                    if progress is None:
+                        completed += 1
+                        print(f'[{completed}/{len(pending)}] {case["id"]}: '
+                              f'{state.get("retrieval_status")} / {state.get("answer_status", "not attempted")}',
+                              flush=True)
 
-        await asyncio.gather(*(work(index, case) for index, case in pending))
+            await asyncio.gather(*(work(index, case) for index, case in pending))
         return pd.DataFrame(rows)
 
     def metrics(self, cases=None):
