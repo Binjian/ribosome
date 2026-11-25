@@ -151,6 +151,49 @@ def test_profile_filter_still_applies_before_category_reranking(rag):
     assert rag.collection.calls[0]['ids'] == ['weak-match']
 
 
+@pytest.mark.parametrize(('profile', 'expected_ids'), [
+    (None, ['generic', 'matching', 'weak-match']),
+    ('5.0', ['weak-match']),
+])
+def test_category_free_retrieval_searches_active_mapped_objects_once(rag, profile, expected_ids):
+    def unexpected_rerank(hits, category):
+        pytest.fail('Category-free retrieval invoked a category reranker')
+
+    rag.app.rerank = unexpected_rerank
+    result = asyncio.run(rag.app.retrieve('question', top_k=4, profile=profile))
+
+    assert result['category'] is None
+    assert [hit['record']['id'] for hit in result['hits']] == expected_ids
+    assert [item['object_id'] for item in result['evidence']] == expected_ids
+    assert rag.embedder.calls == [dict(model='fake', input='question')]
+    request, = rag.collection.calls
+    assert set(request['ids']) == set(expected_ids)
+    assert rag.app.connection.total_changes == 0
+
+
+def test_structured_evidence_contains_only_blocks_admitted_to_context(rag, monkeypatch):
+    original_context_parts = rag.app._context_parts
+
+    def context_parts(hit, records, remaining_chars):
+        if hit['record']['id'] == 'generic':
+            return ['oversized evidence ' * 100]
+        return original_context_parts(hit, records, remaining_chars)
+
+    monkeypatch.setattr(rag.app, '_context_parts', context_parts)
+    rag.app.max_context_chars = 400
+    result = asyncio.run(rag.app.retrieve('question', top_k=2))
+
+    assert [hit['record']['id'] for hit in result['hits']] == ['generic', 'matching']
+    assert result['omissions'] == ['generic']
+    evidence, = result['evidence']
+    assert evidence['object_id'] == 'matching'
+    assert evidence['source_file'] == 'arc.md'
+    assert (evidence['line_start'], evidence['line_end']) == (1, 3)
+    assert (evidence['profile'], evidence['revision']) == ('4.0', 'test')
+    assert 'Evidence for matching' in evidence['text']
+    assert result['context'] == f"[E1] {evidence['citation']}\n{evidence['text']}"
+
+
 def test_answer_uses_configured_ranking_for_evidence_and_summary(rag):
     result = asyncio.run(rag.app.answer('question', 'arc_welding', top_k=1))
     assert result['hits'][0]['record']['id'] == 'matching'
@@ -201,7 +244,8 @@ def test_reranking_keeps_source_hits_unchanged_and_breaks_ties_deterministically
     assert hits == before
 
 
-def test_exact_definition_survives_examples_and_excludes_other_command_profile_and_inactive(rag):
+@pytest.mark.parametrize('category', ['arc_welding', None])
+def test_exact_definition_survives_examples_and_excludes_other_command_profile_and_inactive(rag, category):
     def add(generation, command, profile, active=True):
         path = f'assets/code-docs.{profile}/.md/{generation}_semantics.json'
         rag.app.mapping.append(dict(key=generation, profile=profile, category='general_operation', revision='test'))
@@ -222,7 +266,7 @@ def test_exact_definition_survives_examples_and_excludes_other_command_profile_a
     add('other-command5', 'MOVC', '5.0')
     add('definition4', 'MOVL', '4.0')
     add('inactive-definition5', 'MOVL', '5.0', active=False)
-    result = asyncio.run(rag.app.retrieve('Explain MOVL P9 VL=20 ACC=100 CNT=100', 'arc_welding', top_k=2, profile='5.0'))
+    result = asyncio.run(rag.app.retrieve('Explain MOVL P9 VL=20 ACC=100 CNT=100', category, top_k=2, profile='5.0'))
     assert [h['record']['id'] for h in result['hits']] == ['definition5', 'other-command5']
     assert result['hits'][0]['instruction_definition'] is True
     assert '速度单位 mm/s' in result['context']
