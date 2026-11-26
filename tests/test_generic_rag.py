@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -6,7 +7,7 @@ import pytest
 from layout_bundle_factory import build_synthetic_bundle
 from ribosome.application.layout_rag import LayoutRAGApplication
 from ribosome.preprocessing.ocr.layout_bundle import ingest_layout_bundle
-from ribosome.rag.generic import GenericRAG, ollama_answer_generator
+from ribosome.rag.generic import GenericRAG, RAGEvidence, ollama_answer_generator
 from ribosome.retrieval.layout_rag import SQLiteRetrievalRecordStore
 
 
@@ -104,6 +105,7 @@ def test_combined_budget_reserves_both_sources_and_labels_only_selected_blocks()
 
 @pytest.mark.parametrize("model_output", [
     "INSUFFICIENT_EVIDENCE",
+    "INSUFFICIENT_EVIDENCE\nExcerpt [E1] only gives the motion command.",
     "Unsupported claim without citations.",
     "Valid label [E1] and unknown label [E2].",
 ])
@@ -120,6 +122,8 @@ def test_abstention_keeps_object_only_evidence(model_output):
     generator.assert_awaited_once_with(answer.query_result)
     assert answer.abstained
     assert answer.query_result.citations["E1"].text == "Exact source"
+    if model_output.startswith("INSUFFICIENT_EVIDENCE"):
+        assert answer.abstention_reason == "insufficient_evidence"
 
 
 def test_empty_retrieval_skips_generation():
@@ -172,3 +176,100 @@ def test_backend_failure_cancels_and_drains_the_other_query():
         assert stopped.is_set()
 
     asyncio.run(run())
+
+
+def candidate_backend(*items):
+    return SimpleNamespace(candidates=AsyncMock(return_value=items))
+
+
+def test_enhanced_query_shares_embedding_and_reranks_across_sources():
+    prompt = "《控制柜手册》的“额定电流”是什么？"
+    vector = [0.125, 0.25]
+    embed = AsyncMock(return_value=vector)
+    objects = candidate_backend(RAGEvidence(
+        "object", "旧控制柜的电流范围", "Old cabinet",
+        {"object_id": "old", "ranks": {"dense": 1}},
+    ))
+    office_item = RAGEvidence(
+        "office", "额定电流：10 A", "Cabinet table line 15",
+        {"document_id": "cabinet", "title": "《控制柜手册》 A-1", "line_start": 15,
+         "line_end": 15, "ranks": {"lexical": 2}},
+    )
+    office = candidate_backend(
+        office_item, replace(office_item, metadata=dict(office_item.metadata, ranks={"dense": 5})),
+    )
+    task = candidate_backend(RAGEvidence(
+        "task", "Wait for signal and program end.", "Program",
+        {"task_object_id": "workflow-id", "ranks": {"dense": 1}},
+    ))
+    ocr = candidate_backend(RAGEvidence(
+        "ocr", "额定电压：220 V", "Other OCR page",
+        {"document_id": "other", "region_ids": ["p1-r1"], "ranks": {"hybrid": 1}},
+    ))
+    rag = GenericRAG(
+        object_rag=objects, office_rag=office, task_rag=task, ocr_rag=ocr, query_embedder=embed,
+    )
+
+    result = asyncio.run(rag.query(prompt))
+
+    embed.assert_awaited_once_with(prompt)
+    for backend in (objects, office, task, ocr):
+        backend.candidates.assert_awaited_once_with(prompt, limit=12, query_embedding=vector)
+    assert result.citations["E1"] == office_item
+    assert len(result.evidence) == 4
+    trace = result.diagnostics[0]
+    assert trace["ranks"] == {"office:lexical": 2, "office:dense": 5}
+    assert trace["metadata"]["line_start"] == 15
+    assert trace["selected_label"] == "E1"
+    assert trace["selection"] == "full"
+    assert rag.candidate_limit == 12
+
+    rag.joint_ranking = False
+    unranked = asyncio.run(rag.query(prompt))
+    assert [item.source for item in unranked.evidence] == ["object", "office", "task", "ocr"]
+
+
+def test_context_fits_independently_cited_rows_from_competing_revisions():
+    prompt = "操作手册中“行程”限制是多少？"
+    row_a = RAGEvidence(
+        "object", "行程 10 mm", "A-1 line 2",
+        {"document_id": "a", "title": "操作手册", "revision": "A-1", "line_start": 2},
+    )
+    row_b = RAGEvidence(
+        "object", "行程 20 mm", "B-1 line 2",
+        {"document_id": "b", "title": "操作手册", "revision": "B-1", "line_start": 2},
+    )
+    table = replace(
+        row_a, text="行程 10 mm\n" + "x" * 32, citation="A-1 table",
+        metadata=dict(row_a.metadata, passage_variants=(row_a,)),
+    )
+    rag = GenericRAG(
+        object_rag=candidate_backend(table, row_b), ocr_rag=candidate_backend(),
+        enhanced=True, max_context_chars=60,
+    )
+
+    both = asyncio.run(rag.query(prompt))
+    assert list(both.citations.values()) == [row_a, row_b]
+    assert both.diagnostics[0]["selection"] == "compact"
+    assert len(both.context) <= 60
+
+    specified = asyncio.run(rag.query(prompt + "请依据 B-1。"))
+    assert specified.citations["E1"] == row_b
+
+
+def test_legacy_diagnostics_distinguish_source_trimming_from_selection():
+    kept = object_excerpt("A short passage")
+    objects = object_backend(kept)
+    objects.retrieve.return_value["hits"] = (
+        {"record": {"id": "excluded", "source_file": "controller.md",
+                    "attributes": {"line_start": 18, "line_end": 30}}},
+        {"record": {"id": kept["object_id"]}},
+    )
+    rag = GenericRAG(object_rag=objects, ocr_rag=ocr_backend())
+
+    result = asyncio.run(rag.query("Controller"))
+
+    trimmed, selected = result.diagnostics
+    assert trimmed["selection"] == "source_trimmed" and trimmed["selected_label"] is None
+    assert trimmed["metadata"]["line_start"] == 18
+    assert selected["selected_label"] == "E1" and selected["selection"] == "full"
