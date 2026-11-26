@@ -69,8 +69,10 @@ ribosome-prepare = "ribosome.prepare:main"
 [tool.setuptools.dynamic]
 version = { attr = "ribosome.__version__" }
 
-[tool.setuptools.packages.find]
-include = ["ribosome*"]
+[tool.setuptools.package-dir]
+ribosome = "ribosome"
+# The notebook and the service share these index adapters and their relative imports.
+"ribosome.rag_utils" = "utils/rag"
 
 [tool.nbdev]
 clear_all = true

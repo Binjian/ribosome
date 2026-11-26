@@ -12,11 +12,14 @@ RIBOSOME_PROFILE=llm-backend uv run ribosome-prepare
 
 `standalone` is the default for Ribosome's command and exports every notebook
 with a `default_exp` module. `llm-backend` exports natural-text embedding,
-object embedding, object RAG, and `application.process_parameters` from
+object embedding, generic RAG, its object and OCR retrievers, and `application.process_parameters` from
 `nbs/05.application.process_parameters.ipynb`. The separate process-parameter
 tutorial has no export module. `--profile` overrides `RIBOSOME_PROFILE`; unknown
 profiles fail before exporting. Applications supply their own clients, model
 settings and index/mapping paths through the existing constructors.
+
+The generic RAG index discovery and opening helpers are available from
+`ribosome.rag_utils.generic_rag_sources` in an editable install or a prepared wheel.
 
 Neither profile executes notebook code, loads `.env`, opens indexes, rebuilds
 corpus data or calls model services. Imports do not trigger preparation. A profile
