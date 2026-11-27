@@ -86,12 +86,15 @@ class GenericRAGIndexes:
     @classmethod
     def discover(cls, root, embed_model, *, object_index=None, office_index=None,
                  task_index=None, ocr_index=None, mapping_dir=None,
-                 embed_host=OLLAMA_EMBED_HOST, rag_host=OLLAMA_RAG_HOST):
+                 embed_host=OLLAMA_EMBED_HOST, rag_host=OLLAMA_RAG_HOST, historical_hosts=()):
         """Locate the existing paired-server or compatible single-server indexes."""
         root = Path(root).resolve()
-        groups = tuple(dict.fromkeys([
+        host_groups = [
             tuple(sorted({embed_host, rag_host})), (embed_host,), (rag_host,),
-        ]))
+        ]
+        if historical_hosts:
+            host_groups.append(tuple(sorted(set(historical_hosts))))
+        groups = tuple(dict.fromkeys(host_groups))
         model_dir = embed_model.replace("/", "_").replace(":", "-")
         object_root = root / "db/object_embeddings"
         coding = root / Path(object_index).expanduser() if object_index else _default_directory(
@@ -465,7 +468,8 @@ class OCRCandidates:
 
 
 def open_generic_rag(stack, indexes, *, embedder, generator=None, candidate_limit=12,
-                     max_context_chars=24_000, expanded=True, joint_ranking=True, query_embedder=None):
+                     max_context_chars=24_000, expanded=True, joint_ranking=True, query_embedder=None,
+                     object_collection="object_summaries"):
     """Open read-only retrieval sources with caller-owned embedding and generation clients."""
     coding_mapping = load_mapping(indexes.mapping_dir)
 
@@ -482,7 +486,7 @@ def open_generic_rag(stack, indexes, *, embedder, generator=None, candidate_limi
         stack.callback(app.close)
         return app
 
-    coding = open_object(indexes.object_index, "object_summaries")
+    coding = open_object(indexes.object_index, object_collection)
     provider = OllamaEmbeddingProvider(embedder, indexes.embed_model)
     ocr = stack.enter_context(open_ocr_rag(indexes.ocr_index, embed_model=indexes.embed_model, embedder=provider))
     enhanced = expanded or joint_ranking

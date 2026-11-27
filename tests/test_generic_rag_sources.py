@@ -10,12 +10,30 @@ from ribosome.preprocessing.ocr.layout_bundle import ingest_layout_bundle
 from ribosome.rag.object import ObjectRAG, canonical
 from ribosome.retrieval.layout_rag import SQLiteRetrievalRecordStore
 from utils.rag.generic_rag_sources import (
+    GenericRAGIndexes,
     ObjectCandidates,
     OCRCandidates,
     _office_mapping,
 )
 from utils.rag.object_rag_evaluation import digest
 from utils.rag.task_rag import TaskRAG
+
+
+def test_discovery_finds_indexes_published_by_historical_hosts(tmp_path):
+    suffix = "qwen-test-first-11434--second-11434"
+    directories = [tmp_path / "db" / base / suffix for base in (
+        "object_embeddings", "object_embeddings/office.remaining", "task_embeddings",
+    )]
+    for directory in directories:
+        (directory / "chroma").mkdir(parents=True)
+        (directory / "catalog.sqlite3").touch()
+        (directory / "chroma/chroma.sqlite3").touch()
+    options = dict(embed_host="http://local:11434", rag_host="http://local:11434")
+    assert GenericRAGIndexes.discover(tmp_path, "qwen:test", **options).object_index != directories[0]
+    historical = ("http://second:11434", "http://first:11434")
+    indexes = GenericRAGIndexes.discover(tmp_path, "qwen:test", historical_hosts=historical, **options)
+    assert (indexes.object_index, indexes.office_index, indexes.task_index) == tuple(directories)
+    assert tuple(sorted(historical)) in indexes.host_groups
 
 
 def _catalog(db, manual, records):
