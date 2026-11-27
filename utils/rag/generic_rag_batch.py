@@ -14,6 +14,7 @@ from collections import Counter
 from contextlib import AsyncExitStack, closing
 from contextvars import ContextVar
 from hashlib import sha256
+from itertools import batched
 from pathlib import Path
 from time import perf_counter
 
@@ -39,9 +40,16 @@ from .object_rag_evaluation import (
     read_json,
 )
 
-ROOT = Path(__file__).resolve().parents[2]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_BASELINE_PATH = Path("db/generic_rag_evaluation/af023f569467bb38/full.csv")
+ROOT = PROJECT_ROOT
+if not (ROOT / _BASELINE_PATH).is_file() and PROJECT_ROOT.parent.name == "vendors":
+    # In the backend checkout, the shared db symlink points to the full Ribosome corpus.
+    shared_db = PROJECT_ROOT.parents[1] / "db"
+    if shared_db.is_symlink() and (shared_db.resolve().parent / _BASELINE_PATH).is_file():
+        ROOT = shared_db.resolve().parent
 OUTPUT = ROOT / "db/generic_rag_evaluation"
-BASELINE = OUTPUT / "af023f569467bb38" / "full.csv"
+BASELINE = ROOT / _BASELINE_PATH
 REVIEW_MANIFEST = OUTPUT / "grounded-review-20261126.json"
 VARIANTS = {
     "baseline": (False, False),
@@ -346,34 +354,42 @@ async def _run_pending(pending, prompts, workers, description, process, *, reuse
                 group.create_task(worker())
 
 
-async def _run_phases(directory, pending, prompts, workers, open_rag, generate):
-    missing_context = [q for q in pending if not _retrieval_checkpoint(directory, q).is_file()]
-    if missing_context:
-        async with AsyncExitStack() as retrieval_stack:
-            rag = open_rag(retrieval_stack)
+async def _run_phases(directory, pending, prompts, workers, open_rag, generate, *, phase_batch_size=None):
+    batch_size = phase_batch_size or len(pending)
+    batch_count = (len(pending) + batch_size - 1) // batch_size
+    rag = None
 
-            async def retrieve(question):
-                result = await _run_prompt(rag, question, retrieve_only=True)
-                path = (_retrieval_checkpoint(directory, question) if result["status"] == "retrieved"
-                        else _checkpoint(directory, question))
-                atomic_json(path, result)
-                return result
+    async def retrieve(question):
+        result = await _run_prompt(rag, question, retrieve_only=True)
+        path = (_retrieval_checkpoint(directory, question) if result["status"] == "retrieved"
+                else _checkpoint(directory, question))
+        atomic_json(path, result)
+        return result
 
-            await _run_pending(missing_context, prompts, workers, "Retrieval", retrieve)
+    async def answer(question):
+        checkpoint = read_json(_retrieval_checkpoint(directory, question))
+        result = await _run_prompt(_RetrievedRAG(checkpoint, generate), question, retrieve_only=False)
+        for key, value in checkpoint["telemetry"].items():
+            result["telemetry"][key] += value
+        atomic_json(_checkpoint(directory, question), result)
+        return result
 
-    ready = [q for q in pending if _retrieval_checkpoint(directory, q).is_file()]
-    if ready:
-        async def answer(question):
-            checkpoint = read_json(_retrieval_checkpoint(directory, question))
-            rag = _RetrievedRAG(checkpoint, generate)
-            result = await _run_prompt(rag, question, retrieve_only=False)
-            for key, value in checkpoint["telemetry"].items():
-                result["telemetry"][key] += value
-            atomic_json(_checkpoint(directory, question), result)
-            return result
+    async with AsyncExitStack() as retrieval_stack:
+        for number, questions in enumerate(batched(pending, batch_size), start=1):
+            label = f" (batch {number}/{batch_count})" if phase_batch_size is not None else ""
+            missing = [q for q in questions if not _retrieval_checkpoint(directory, q).is_file()]
+            if missing:
+                if rag is None:
+                    # Joint ranking builds in-memory lexical indexes on open.
+                    rag = open_rag(retrieval_stack)
+                await _run_pending(missing, prompts, workers, f"Retrieval{label}", retrieve,
+                                   reused=len(questions) - len(missing))
 
-        await _run_pending(ready, prompts, workers, "Generation", answer,
-                           reused=len(prompts) - len(pending))
+            if number == batch_count:
+                await retrieval_stack.aclose()
+            ready = [q for q in questions if _retrieval_checkpoint(directory, q).is_file()]
+            if ready:
+                await _run_pending(ready, prompts, workers, f"Generation{label}", answer, reused=0)
 
 
 def _write_report(cases, directory, indexes, name):
@@ -431,11 +447,17 @@ def compare_baseline(frame):
 
 
 async def evaluate(cases, *, variant="joint", retrieve_only=False, workers=4, name="full",
-                   schedule="split"):
+                   schedule="split", phase_batch_size=None):
+    """Evaluate the selected cases, optionally alternating phases in batches of unique prompts."""
     if cases.empty or workers < 1:
         raise ValueError("Provide cases and at least one worker")
     if schedule not in {"split", "phased"} or (schedule == "phased" and retrieve_only):
         raise ValueError('Use schedule="split", or schedule="phased" for a full evaluation')
+    if phase_batch_size is not None:
+        if schedule != "phased":
+            raise ValueError('phase_batch_size requires schedule="phased"')
+        if type(phase_batch_size) is not int or phase_batch_size < 1:
+            raise ValueError("phase_batch_size must be a positive integer")
     expanded, joint_ranking = VARIANTS[variant]
     load_dotenv(ROOT / ".env", override=False)
     embed_model = os.getenv("OLLAMA_EMBED_MODEL") or "qwen3-embedding:8b"
@@ -488,7 +510,8 @@ async def evaluate(cases, *, variant="joint", retrieve_only=False, workers=4, na
                 )
 
             if schedule == "phased":
-                await _run_phases(directory, pending, prompts, workers, open_rag, generate)
+                await _run_phases(directory, pending, prompts, workers, open_rag, generate,
+                                  phase_batch_size=phase_batch_size)
             else:
                 rag = open_rag(stack, generate if reader else None)
 

@@ -30,7 +30,8 @@ def backend(tmp_path, monkeypatch):
     )
     state = SimpleNamespace(
         inventories={host: {EMBED_MODEL: "embed-digest", CHAT_MODEL: "chat-digest"} for host in HOSTS},
-        calls=[], active=set(), retrieval_open=False, queries=[], closed=[],
+        calls=[], active=set(), retrieval_open=False, retrieval_opens=0, queries=[], closed=[],
+        chat_with_open_retrieval=[],
         block=None, blocked=None, fail=None,
     )
 
@@ -53,7 +54,10 @@ def backend(tmp_path, monkeypatch):
         async def request(self, operation, question):
             if state.phased:
                 assert self.host not in state.active
-                assert state.retrieval_open == (operation == "embed")
+                if operation == "embed":
+                    assert state.retrieval_open
+                elif state.retrieval_open:
+                    state.chat_with_open_retrieval.append(question)
             state.calls.append((operation, self.host, question))
             state.active.add(self.host)
             try:
@@ -93,7 +97,9 @@ def backend(tmp_path, monkeypatch):
 
     def open_rag(stack, selected, *, generator, query_embedder, **kwargs):
         assert selected is indexes
+        assert not state.retrieval_open
         state.retrieval_open = True
+        state.retrieval_opens += 1
         stack.callback(setattr, state, "retrieval_open", False)
         return RAG(object_rag=None, ocr_rag=None, generator=generator, query_embedder=query_embedder)
 
@@ -138,12 +144,75 @@ def test_phases_route_both_models_and_reuse_cache(backend):
     }
     kinds = [kind for kind, _, _ in state.calls]
     assert kinds == ["embed"] * 3 + ["chat"] * 3
+    assert not state.chat_with_open_retrieval
     before = len(state.calls)
     _, resumed = asyncio.run(batch.evaluate(
         cases("warm", "warm", "empty", "invalid", "cold"), schedule="phased",
     ))
     assert resumed == report
     assert len(state.calls) == before
+
+
+def test_phased_batches_retrieve_and_generate_unique_prompts_in_case_order(backend):
+    state, _, cases = backend
+    rows = cases("first", "second", "third", "first", "fourth", "fifth")
+    frame, report = asyncio.run(batch.evaluate(rows, schedule="phased", phase_batch_size=2))
+
+    assert frame.status.tolist() == ["answered"] * len(rows)
+    assert frame.checkpoint[0] == frame.checkpoint[3]
+    assert [(kind, question) for kind, _, question in state.calls] == [
+        ("embed", "first"), ("embed", "second"), ("chat", "first"), ("chat", "second"),
+        ("embed", "third"), ("embed", "fourth"), ("chat", "third"), ("chat", "fourth"),
+        ("embed", "fifth"), ("chat", "fifth"),
+    ]
+    assert state.queries == ["first", "second", "third", "fourth", "fifth"]
+    assert state.retrieval_opens == 1
+    assert state.chat_with_open_retrieval == ["first", "second", "third", "fourth"]
+    assert not state.retrieval_open
+
+    state.calls.clear()
+    _, resumed = asyncio.run(batch.evaluate(rows, schedule="phased"))
+    assert resumed == report
+    assert not state.calls
+
+
+def test_phased_batches_resume_interrupted_generation_with_different_batch_size(backend):
+    state, _, cases = backend
+    rows = cases("first", "second", "third", "fourth", "fifth")
+
+    async def run():
+        state.block = ("chat", "fourth")
+        state.blocked = asyncio.Event()
+        interrupted = asyncio.create_task(batch.evaluate(
+            rows, schedule="phased", workers=1, phase_batch_size=2,
+        ))
+        await asyncio.wait_for(state.blocked.wait(), timeout=2)
+        interrupted.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await interrupted
+        assert not state.retrieval_open and not state.active
+        directory = next(batch.OUTPUT.glob("*/settings.json")).parent
+        assert batch._retrieval_checkpoint(directory, "fourth").is_file()
+        assert not batch._retrieval_checkpoint(directory, "fifth").exists()
+
+        state.block = None
+        state.calls.clear()
+        frame, report = await batch.evaluate(rows, schedule="phased", workers=1, phase_batch_size=1)
+        assert frame.status.tolist() == ["answered"] * len(rows)
+        assert report.parent == directory
+        assert [(kind, question) for kind, _, question in state.calls] == [
+            ("chat", "fourth"), ("embed", "fifth"), ("chat", "fifth"),
+        ]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("schedule", "size"), [("phased", 0), ("phased", True), ("split", 2)])
+def test_invalid_phase_batch_sizes_are_rejected_before_inference(backend, schedule, size):
+    state, _, cases = backend
+    with pytest.raises(ValueError, match="phase_batch_size"):
+        asyncio.run(batch.evaluate(cases("question"), schedule=schedule, phase_batch_size=size))
+    assert not state.calls and not batch.OUTPUT.exists()
 
 
 @pytest.mark.parametrize("phase", ["embed", "chat"])
@@ -230,4 +299,6 @@ def test_split_fingerprint_and_notebook_defaults(backend):
         if cell.cell_type == "code":
             compile(cell.source, str(path), "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
     assert 'OLLAMA_SCHEDULE = "phased"' in notebook.cells[2].source
+    assert "PHASE_BATCH_SIZE = " in notebook.cells[2].source
     assert "schedule=OLLAMA_SCHEDULE" in notebook.cells[6].source
+    assert "phase_batch_size=PHASE_BATCH_SIZE" in notebook.cells[6].source
