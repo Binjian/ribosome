@@ -1,7 +1,6 @@
 import asyncio
 import json
 import sqlite3
-import tomllib
 from dataclasses import replace
 from pathlib import Path
 
@@ -24,6 +23,7 @@ from ribosome.retrieval.layout_rag import (
     SQLiteRetrievalRecordStore,
     evaluate_retriever,
 )
+from setuptools.config.pyprojecttoml import read_configuration
 
 
 def _result(tmp_path):
@@ -186,8 +186,17 @@ def test_retrieval_metrics_and_subpackage_packaging(tmp_path):
         assert unanswerable.unanswerable_cases == 1
         assert unanswerable.abstention_accuracy == 1.0
 
-    pyproject = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["tool"]["setuptools"]["packages"]["find"]["include"] == ["ribosome*"]
+    pyproject_path = Path(__file__).parents[1] / "pyproject.toml"
+    setuptools_config = read_configuration(pyproject_path)["tool"]["setuptools"]
+    packages = set(setuptools_config["packages"])
+    assert {
+        "ribosome",
+        "ribosome.preprocessing.ocr",
+        "ribosome.retrieval",
+        "ribosome.rag_utils",
+    } <= packages
+    assert all(name == "ribosome" or name.startswith("ribosome.") for name in packages)
+    assert setuptools_config["package-dir"]["ribosome.rag_utils"] == "utils/rag"
 
 
 def test_pipeline_versions_coexist_and_queries_are_scoped(tmp_path):

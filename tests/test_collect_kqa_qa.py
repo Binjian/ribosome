@@ -12,11 +12,9 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 import requests
-
 from utils.krl import collect_kqa_qa as kqa
 from utils.krl import collect_krl_qa as collector
 from utils.krl.krl_collection_store import _saved_records
-
 
 ROOT = Path(__file__).resolve().parents[1]
 ANSWER = "## 检查步骤\n\n先确认控制柜型号与 KSS 版本。  \n\n| 项目 | 记录 |\n| --- | --- |\n| 软件 | 待核实 |\n"
@@ -43,7 +41,7 @@ def _interrupted_stream(*chunks):
     return response
 
 
-def test_kqa_defaults_and_question_bank_are_complete_and_distinct():
+def test_kqa_defaults():
     args = kqa.build_parser().parse_args([])
     assert args.questions == ROOT / "assets/KUKA/KQA/kqa_questions_1000.md"
     assert args.output == ROOT / "assets/KUKA/KQA/kqa_qa_collected.md"
@@ -51,17 +49,23 @@ def test_kqa_defaults_and_question_bank_are_complete_and_distinct():
     assert args.recover_saved_answer is False
     assert kqa.PROFILE.robot_model == "intelligent_customer_service_robot"
     assert kqa.PROFILE.answer_path == "/api/krl/selectQuestionInfo"
-    questions = collector.parse_questions(args.questions)
-    assert [question.id for question in questions] == list(range(1, 1001))
-    # Sample identifiers alone must not make repeated prompts appear distinct.
-    prompts = [re.sub(r"【样本\d+[^】]*】", "", question.prompt) for question in questions]
-    assert len(set(prompts)) == 1000
-    assert all(question.title and question.prompt.strip() for question in questions)
     krl_args = collector.build_parser().parse_args([])
     assert krl_args.start == 19
     assert krl_args.output == ROOT / "assets/KUKA/KRL/krl_qa_collected.md"
     with pytest.raises(SystemExit):
         collector.build_parser().parse_args(["--recover-saved-answer"])
+
+
+def test_kqa_question_bank_is_complete_and_distinct():
+    source = kqa.PROFILE.questions
+    if not source.is_file():
+        pytest.skip("The local KQA question bank is not present")
+    questions = collector.parse_questions(source)
+    assert [question.id for question in questions] == list(range(1, 1001))
+    # Sample identifiers alone must not make repeated prompts appear distinct.
+    prompts = [re.sub(r"【样本\d+[^】]*】", "", question.prompt) for question in questions]
+    assert len(set(prompts)) == 1000
+    assert all(question.title and question.prompt.strip() for question in questions)
 
 
 @pytest.mark.parametrize("module", [False, True])
@@ -72,15 +76,24 @@ def test_kqa_dry_run_from_another_directory_does_not_create_output(module, tmp_p
         entry = ["-m", "utils.krl.collect_kqa_qa"]
     else:
         entry = [str(ROOT / "utils/krl/collect_kqa_qa.py")]
-    output = tmp_path / "absent" / "qa.md"
+    source = tmp_path / "questions.md"
+    source.write_text(
+        "## 0001 控制系统版本\n\n如何确认控制柜型号与 KSS 版本？\n\n"
+        "## 0002 操作日志\n\n如何查找最近的操作日志？\n",
+        encoding="utf-8",
+    )
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    output = work_dir / "absent" / "qa.md"
     result = subprocess.run(
-        [sys.executable, *entry, "--dry-run", "--concurrency", "1", "--output", str(output)],
-        cwd=tmp_path, env=environment, capture_output=True, text=True, timeout=30,
+        [sys.executable, *entry, "--dry-run", "--concurrency", "1",
+         "--questions", str(source), "--output", str(output)],
+        cwd=work_dir, env=environment, capture_output=True, text=True, timeout=30,
     )
     assert result.returncode == 0, result.stderr
-    assert "Source: 1000 questions; saved: 0; pending: 1000" in result.stdout
+    assert "Source: 2 questions; saved: 0; pending: 2" in result.stdout
     assert "Next: 0001 " in result.stdout
-    assert not list(tmp_path.iterdir())
+    assert not list(work_dir.iterdir())
 
 
 def test_kqa_help_works_without_local_settings_from_another_directory(tmp_path):

@@ -25,6 +25,13 @@ ANSWER = "## 执行解释\n\n```krl\n  $OUT[10] = TRUE\n```\n\n| 变量 | 值 |\
 QUESTION = collector.Question(1, "变量与输出", PROMPT)
 
 
+@pytest.fixture(scope="module")
+def krlu_question_bank(tmp_path_factory):
+    path = tmp_path_factory.mktemp("krlu-question-bank") / "krlu_questions_1000.md"
+    path.write_text(generator.render(), encoding="utf-8")
+    return path
+
+
 def _response(data=None, *, answer=None, code="0"):
     response = MagicMock()
     response.status_code = 200
@@ -46,16 +53,16 @@ def _project_responses(*, training=2, file_status=0, session_id="project-session
     ]
 
 
-def test_defaults_and_generated_bank_have_one_thousand_distinct_program_prompts():
+def test_defaults_and_generated_bank_have_one_thousand_distinct_program_prompts(krlu_question_bank):
     args = krlu.build_parser().parse_args([])
-    assert args.questions == ROOT / "assets/KUKA/KRLU/krlu_questions_1000.md"
+    assert args.questions == generator.DEFAULT_OUTPUT == ROOT / "assets/KUKA/KRLU/krlu_questions_1000.md"
     assert args.output == ROOT / "assets/KUKA/KRLU/krlu_qa_collected.md"
     assert args.start == 1
     assert krlu.PROFILE.robot_model is None
     assert krlu.PROFILE.stream_path == "/api/krl/stream"
-    questions = collector.parse_questions(args.questions)
+    questions = collector.parse_questions(krlu_question_bank)
     assert [question.id for question in questions] == list(range(1, 1001))
-    assert args.questions.read_text(encoding="utf-8") == generator.render()
+    assert krlu_question_bank.read_text(encoding="utf-8") == generator.render()
     assert len(generator.TOPICS) == 50
     assert all(sum(question.title.startswith(title + "｜") for question in questions) == 20
                for title, _ in generator.TOPICS)
@@ -73,15 +80,25 @@ def test_defaults_and_generated_bank_have_one_thousand_distinct_program_prompts(
     assert args.output != kqa.PROFILE.output != collector.KRL_PROFILE.output
 
 
+def test_local_krlu_question_bank_matches_generator():
+    if not generator.DEFAULT_OUTPUT.is_file():
+        pytest.skip("Local KRLU question bank is absent")
+    assert generator.DEFAULT_OUTPUT.read_text(encoding="utf-8") == generator.render()
+
+
 @pytest.mark.parametrize("module", [False, True])
-def test_dry_run_and_help_work_from_another_directory_without_outputs(module, tmp_path):
+def test_dry_run_and_help_work_from_another_directory_without_outputs(module, tmp_path, krlu_question_bank):
     environment = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
     if module:
         environment["PYTHONPATH"] = str(ROOT)
         entry = ["-m", "utils.krl.collect_krlu_qa"]
     else:
         entry = [str(ROOT / "utils/krl/collect_krlu_qa.py")]
-    for flags in (["--help"], ["--dry-run", "--concurrency", "1", "--output", str(tmp_path / "absent" / "qa.md")]):
+    for flags in (
+        ["--help"],
+        ["--dry-run", "--concurrency", "1", "--questions", str(krlu_question_bank),
+         "--output", str(tmp_path / "absent" / "qa.md")],
+    ):
         result = subprocess.run(
             [sys.executable, *entry, *flags], cwd=tmp_path, env=environment,
             capture_output=True, text=True, timeout=30,
@@ -264,8 +281,10 @@ def test_transient_upload_failure_restarts_fresh_session_but_fetch_retry_does_no
 
 @pytest.mark.parametrize("error", [requests.exceptions.ProxyError, requests.exceptions.ConnectTimeout,
                                   requests.exceptions.ReadTimeout])
-def test_0416_stream_retry_reuses_training_only_if_submission_was_unsent(error, tmp_path, monkeypatch):
-    question = next(q for q in collector.parse_questions(krlu.PROFILE.questions) if q.id == 416)
+def test_0416_stream_retry_reuses_training_only_if_submission_was_unsent(
+    error, tmp_path, monkeypatch, krlu_question_bank,
+):
+    question = next(q for q in collector.parse_questions(krlu_question_bank) if q.id == 416)
     output = tmp_path / "qa.md"
     expected = "本次调用后 `STATE=#RUNNING`、`COUNT=15`。同一次 `SWITCH` 只执行 `CASE #IDLE`。"
 
@@ -287,7 +306,7 @@ def test_0416_stream_retry_reuses_training_only_if_submission_was_unsent(error, 
     monkeypatch.setattr(collector, "load_credentials", lambda _: ("test-account", "test-password"))
     monkeypatch.setattr(krlu.KrluClient, "login", lambda *args, **kwargs: None)
     assert krlu.main([
-        "--start", "416", "--end", "416", "--output", str(output),
+        "--start", "416", "--end", "416", "--questions", str(krlu_question_bank), "--output", str(output),
         "--concurrency", "1", "--delay", "0", "--retries", "1", "--retry-delay", "0",
     ]) == 0
 
@@ -473,8 +492,8 @@ def test_normal_resume_recovers_legacy_creation_failures_only(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize("case", ["ready", "wrong-question", "missing-dat", "duplicate", "training"])
-def test_recover_unasked_numbered_project_without_uploading_again(case):
-    question = next(q for q in collector.parse_questions(krlu.PROFILE.questions) if q.id == 416)
+def test_recover_unasked_numbered_project_without_uploading_again(case, krlu_question_bank):
+    question = next(q for q in collector.parse_questions(krlu_question_bank) if q.id == 416)
     files = [{"name": name, "status": 0} for name, _ in krlu.program_files(question)]
     if case == "wrong-question":
         files[0]["name"] = "KRLU_0417.src"
