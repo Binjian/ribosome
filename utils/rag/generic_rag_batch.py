@@ -22,6 +22,7 @@ from dotenv import load_dotenv
 from ollama import AsyncClient
 from ribosome.ollama_config import OLLAMA_EMBED_HOST, OLLAMA_RAG_HOST, OLLAMA_TRUST_ENV
 from ribosome.rag.generic import (
+    GenericRAG,
     GenericRAGQueryResult,
     RAGEvidence,
     ollama_answer_generator,
@@ -184,28 +185,87 @@ def _connect(stack, host):
     return client
 
 
-async def _model_digest(client, model):
+def _inventory_digest(inventory, model):
     name = model if ":" in model.rsplit("/", 1)[-1] else f"{model}:latest"
-    inventory = await client.list()
     for entry in inventory.models:
         if entry.model == name and entry.digest:
             return entry.digest
     raise ValueError(f"Configured Ollama model is missing from the endpoint: {model}")
 
 
-class _EmbeddingClient:
-    def __init__(self, client, indexes, model_digest):
-        self.cache = QueryEmbeddingCache(
-            client, indexes.embed_model, {"model_digest": model_digest},
-            indexes.embedding_dimension, OUTPUT / "query_embeddings",
+async def _model_digest(client, model):
+    return _inventory_digest(await client.list(), model)
+
+
+class _OllamaPool:
+    """Lease one inference slot per host to either stage of the batch."""
+
+    def __init__(self, clients):
+        self.clients = clients
+        self.slots = asyncio.Queue()
+        for host in clients:
+            self.slots.put_nowait(host)
+
+    async def check_models(self, *models):
+        async def check(host, client):
+            try:
+                async with asyncio.timeout(30):
+                    inventory = await client.list()
+                return tuple(_inventory_digest(inventory, model) for model in models)
+            except Exception as exc:
+                detail = str(exc) or type(exc).__name__
+                raise ValueError(f"Ollama preflight at {host} for {', '.join(models)}: {detail}") from exc
+
+        results = await asyncio.gather(
+            *(check(host, client) for host, client in self.clients.items()), return_exceptions=True,
         )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        for model, digests in zip(models, zip(*results, strict=True), strict=True):
+            if len(set(digests)) != 1:
+                details = ", ".join(f"{host}={value}" for host, value in zip(self.clients, digests, strict=True))
+                raise ValueError(f"Ollama model digest mismatch for {model}: {details}")
+        return results[0]
+
+    async def _request(self, operation, **kwargs):
+        host = await self.slots.get()
+        try:
+            return await getattr(self.clients[host], operation)(**kwargs)
+        except Exception as exc:
+            detail = str(exc) or type(exc).__name__
+            raise RuntimeError(f"Ollama {operation} at {host}: {detail}") from exc
+        finally:
+            self.slots.put_nowait(host)
+
+    async def embed(self, **kwargs):
+        return await self._request("embed", **kwargs)
+
+    async def chat(self, **kwargs):
+        return await self._request("chat", **kwargs)
+
+
+class _EmbeddingClient:
+    def __init__(self, client, indexes, model_digest, *, split_client=None):
         self.model = indexes.embed_model
+        dimension = indexes.embedding_dimension
+        directory = OUTPUT / "query_embeddings"
+        config = {"model_digest": model_digest}
+        self.split_cache = None
+        if split_client is not None:
+            self.split_cache = QueryEmbeddingCache(split_client, self.model, config, dimension, directory)
+            config = dict(config, hosts=sorted(client.clients))
+        self.cache = QueryEmbeddingCache(
+            client, self.model, config, dimension, directory,
+        )
 
     async def embed(self, *, model, input):
         if model != self.model:
             raise ValueError(f"Expected embedding model {self.model}, got {model}")
         question, = [input] if isinstance(input, str) else input
         vector = self.cache.load(question)
+        if vector is None and self.split_cache is not None:
+            vector = self.split_cache.load(question)
         if vector is None:
             metrics = TELEMETRY.get()
             if metrics is not None:
@@ -221,6 +281,26 @@ class _EmbeddingClient:
 
 def _checkpoint(directory, question):
     return directory / "prompts" / f"{digest(question)}.json"
+
+
+def _retrieval_checkpoint(directory, question):
+    return directory / "retrieval" / f"{digest(question)}.json"
+
+
+class _RetrievedRAG(GenericRAG):
+    """Run the standard answer validation against a saved query result."""
+
+    def __init__(self, checkpoint, generator):
+        super().__init__(object_rag=None, ocr_rag=None, generator=generator)
+        self.checkpoint = checkpoint
+
+    async def query(self, prompt):
+        evidence = self.checkpoint["evidence"]
+        excerpts = tuple(
+            RAGEvidence(item["source"], item["text"], item["citation"], item)
+            for item in (evidence[f"E{number}"] for number in range(1, len(evidence) + 1))
+        )
+        return GenericRAGQueryResult(prompt, excerpts, tuple(self.checkpoint["candidates"]))
 
 
 async def _run_prompt(rag, question, retrieve_only):
@@ -244,6 +324,56 @@ async def _run_prompt(rag, question, retrieve_only):
     finally:
         metrics["latency_seconds"] = perf_counter() - start
         TELEMETRY.reset(token)
+
+
+async def _run_pending(pending, prompts, workers, description, process, *, reused=None):
+    queue = iter(pending)
+    if reused is None:
+        reused = len(prompts) - len(pending)
+    with tqdm(total=len(pending) + reused, initial=reused, desc=description, unit="prompt") as progress:
+        failed = 0
+
+        async def worker():
+            nonlocal failed
+            for question in queue:
+                result = await process(question)
+                failed += prompts[question] if result["status"] == "error" else 0
+                progress.set_postfix(reused=reused, failed_cases=failed, refresh=False)
+                progress.update()
+
+        async with asyncio.TaskGroup() as group:
+            for _ in range(min(workers, len(pending))):
+                group.create_task(worker())
+
+
+async def _run_phases(directory, pending, prompts, workers, open_rag, generate):
+    missing_context = [q for q in pending if not _retrieval_checkpoint(directory, q).is_file()]
+    if missing_context:
+        async with AsyncExitStack() as retrieval_stack:
+            rag = open_rag(retrieval_stack)
+
+            async def retrieve(question):
+                result = await _run_prompt(rag, question, retrieve_only=True)
+                path = (_retrieval_checkpoint(directory, question) if result["status"] == "retrieved"
+                        else _checkpoint(directory, question))
+                atomic_json(path, result)
+                return result
+
+            await _run_pending(missing_context, prompts, workers, "Retrieval", retrieve)
+
+    ready = [q for q in pending if _retrieval_checkpoint(directory, q).is_file()]
+    if ready:
+        async def answer(question):
+            checkpoint = read_json(_retrieval_checkpoint(directory, question))
+            rag = _RetrievedRAG(checkpoint, generate)
+            result = await _run_prompt(rag, question, retrieve_only=False)
+            for key, value in checkpoint["telemetry"].items():
+                result["telemetry"][key] += value
+            atomic_json(_checkpoint(directory, question), result)
+            return result
+
+        await _run_pending(ready, prompts, workers, "Generation", answer,
+                           reused=len(prompts) - len(pending))
 
 
 def _write_report(cases, directory, indexes, name):
@@ -300,9 +430,12 @@ def compare_baseline(frame):
     return grouped
 
 
-async def evaluate(cases, *, variant="joint", retrieve_only=False, workers=4, name="full"):
+async def evaluate(cases, *, variant="joint", retrieve_only=False, workers=4, name="full",
+                   schedule="split"):
     if cases.empty or workers < 1:
         raise ValueError("Provide cases and at least one worker")
+    if schedule not in {"split", "phased"} or (schedule == "phased" and retrieve_only):
+        raise ValueError('Use schedule="split", or schedule="phased" for a full evaluation')
     expanded, joint_ranking = VARIANTS[variant]
     load_dotenv(ROOT / ".env", override=False)
     embed_model = os.getenv("OLLAMA_EMBED_MODEL") or "qwen3-embedding:8b"
@@ -311,10 +444,18 @@ async def evaluate(cases, *, variant="joint", retrieve_only=False, workers=4, na
         ROOT, embed_model, object_index=os.getenv("OBJECT_RAG_INDEX") or None,
     )
     async with AsyncExitStack() as stack:
-        embedder = _connect(stack, OLLAMA_EMBED_HOST)
-        embed_digest = await _model_digest(embedder, embed_model)
-        chat = None if retrieve_only else _connect(stack, OLLAMA_RAG_HOST)
-        chat_digest = await _model_digest(chat, chat_model) if chat is not None else None
+        primary_embedder = _connect(stack, OLLAMA_EMBED_HOST)
+        split_client = None
+        if schedule == "phased":
+            clients = {OLLAMA_EMBED_HOST: primary_embedder, OLLAMA_RAG_HOST: _connect(stack, OLLAMA_RAG_HOST)}
+            embedder = chat = _OllamaPool(clients)
+            embed_digest, chat_digest = await embedder.check_models(embed_model, chat_model)
+            split_client = primary_embedder
+        else:
+            embedder = primary_embedder
+            embed_digest = await _model_digest(embedder, embed_model)
+            chat = None if retrieve_only else _connect(stack, OLLAMA_RAG_HOST)
+            chat_digest = await _model_digest(chat, chat_model) if chat is not None else None
         settings = dict(
             pipeline="generic-rag-batch-v2", variant=variant, expanded=expanded, joint_ranking=joint_ranking,
             candidate_limit=12, max_context_chars=24_000, retrieve_only=retrieve_only,
@@ -324,6 +465,8 @@ async def evaluate(cases, *, variant="joint", retrieve_only=False, workers=4, na
             core_sha256=CORE_SHA256, sources_sha256=SOURCES_SHA256,
             indexes=indexes.identity(expanded=expanded),
         )
+        if schedule == "phased":
+            settings.update(schedule=schedule, embed_host=sorted(clients), chat_host=sorted(clients))
         directory = OUTPUT / digest(settings)[:16]
         atomic_json(directory / "settings.json", settings)
         print(f"Generic RAG {variant} checkpoints: {directory}", flush=True)
@@ -331,34 +474,30 @@ async def evaluate(cases, *, variant="joint", retrieve_only=False, workers=4, na
         completed = {"retrieved"} if retrieve_only else {"answered", "abstained"}
         pending = [q for q in prompts if read_json(_checkpoint(directory, q), {}).get("status") not in completed]
         if pending:
-            cache = _EmbeddingClient(embedder, indexes, embed_digest)
+            cache = _EmbeddingClient(embedder, indexes, embed_digest, split_client=split_client)
             reader = ollama_answer_generator(chat, chat_model, improved=variant != "baseline") if chat else None
 
             async def generate(result):
                 TELEMETRY.get()["generation_calls"] += 1
                 return await reader(result)
 
-            rag = generic_rag_sources.open_generic_rag(
-                stack, indexes, embedder=cache, generator=generate if reader else None,
-                expanded=expanded, joint_ranking=joint_ranking, query_embedder=cache,
-            )
-            queue = iter(pending)
-            reused = len(prompts) - len(pending)
-            with tqdm(total=len(prompts), initial=reused, desc=variant, unit="prompt") as progress:
-                failed = 0
+            def open_rag(scope, generator=None):
+                return generic_rag_sources.open_generic_rag(
+                    scope, indexes, embedder=cache, generator=generator,
+                    expanded=expanded, joint_ranking=joint_ranking, query_embedder=cache,
+                )
 
-                async def worker():
-                    nonlocal failed
-                    for question in queue:
-                        result = await _run_prompt(rag, question, retrieve_only)
-                        atomic_json(_checkpoint(directory, question), result)
-                        failed += prompts[question] if result["status"] == "error" else 0
-                        progress.set_postfix(reused=reused, failed_cases=failed, refresh=False)
-                        progress.update()
+            if schedule == "phased":
+                await _run_phases(directory, pending, prompts, workers, open_rag, generate)
+            else:
+                rag = open_rag(stack, generate if reader else None)
 
-                async with asyncio.TaskGroup() as group:
-                    for _ in range(min(workers, len(pending))):
-                        group.create_task(worker())
+                async def process(question):
+                    result = await _run_prompt(rag, question, retrieve_only)
+                    atomic_json(_checkpoint(directory, question), result)
+                    return result
+
+                await _run_pending(pending, prompts, workers, variant, process)
     return _write_report(cases, directory, indexes, name)
 
 
