@@ -178,16 +178,6 @@ cython_debug/
 /.env
 /.idea/
 /db/*
-!/db/object_rag_tests/
-/db/object_rag_tests/*
-!/db/object_rag_tests/coverage_questions.csv
-!/db/object_rag_tests/sampled_questions.csv
-!/db/task_rag_tests/
-/db/task_rag_tests/*
-!/db/task_rag_tests/question_with_tasks/
-/db/task_rag_tests/question_with_tasks/*
-!/db/task_rag_tests/question_with_tasks/questions.csv
-!/db/task_rag_tests/question_with_tasks/sampled_questions.csv
 /ribosome/*
 /.python-version
 /log/
