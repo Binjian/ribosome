@@ -1,5 +1,8 @@
 # Build and use a Markdown DOM in Hy
 
+Run these examples alongside their Python equivalents in the
+[Jupyter notebook](lisp-dom-tutorial.ipynb).
+
 In this tutorial you’ll build a small Pandoc-style node in Hy, parse a Markdown
 file into Ribosome’s section DOM, and run an asynchronous traversal. The examples
 use local data and make no model requests.
