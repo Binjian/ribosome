@@ -8,6 +8,17 @@ file into Ribosome’s section DOM, and run an asynchronous traversal. The examp
 use local data and make no model requests.
 [DOM architecture and data formats](dom-architecture.md)
 
+## Open the Jupyter notebook
+
+Follow the setup cell to install the tutorial kernels. With the kernels
+installed, start JupyterLab from the repository root.
+
+```sh
+uv run --no-sync jupyter lab --ServerApp.root_dir=. docs/lisp-dom-tutorial.ipynb
+```
+
+Select **SoS** as the notebook kernel and run the cells from top to bottom.
+
 ## Prepare the checkout
 
 Run the commands from the repository root. Use Python 3.12 or newer, `uv`, and
