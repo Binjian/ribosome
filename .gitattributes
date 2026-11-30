@@ -1,4 +1,6 @@
 *.ipynb merge=nbdev-merge
+# This tutorial requires its SoS kernelspec and cell routing metadata.
+docs/lisp-dom-tutorial.ipynb -filter
 *.pt filter=lfs diff=lfs merge=lfs -text
 *.onnx filter=lfs diff=lfs merge=lfs -text
 *.xlsx filter=lfs diff=lfs merge=lfs -text
