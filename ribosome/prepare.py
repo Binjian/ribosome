@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+from shutil import copyfile
 
 from nbdev.export import nb_export
 
@@ -81,6 +82,13 @@ def prepare(source=None, destination=None, *, profile=None):
             compile(output.read_text(encoding="utf-8"), str(output), "exec")
         except Exception as exc:
             raise RuntimeError(f"Failed to export {notebook}: {exc}") from exc
+    package_source = source / "ribosome"
+    macro_module = Path("application/process_macros.py")
+    bundled_macros = package_source / macro_module
+    if destination != package_source and bundled_macros.is_file():
+        target = destination / macro_module
+        target.parent.mkdir(parents=True, exist_ok=True)
+        copyfile(bundled_macros, target)
     return destination
 
 

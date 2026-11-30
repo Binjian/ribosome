@@ -209,6 +209,7 @@ cython_debug/
 /ribosome/application/*
 !/ribosome/application/__init__.py
 !/ribosome/application/layout_rag.py
+!/ribosome/application/process_macros.py
 /.python-version
 /log/
 # Private unverified chatbot response snapshots.

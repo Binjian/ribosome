@@ -144,6 +144,24 @@ def test_empty_evidence_still_returns_content_summary():
     assert 'No eligible evidence' in result['answer']
 
 
+def test_program_answer_keeps_valid_templates_and_rejects_undefined_macros():
+    from ribosome.rag.object import ObjectRAG
+
+    app = object.__new__(ObjectRAG)
+    category = 'general_operation'
+    assert '#define' not in app._answer_contract(category)[0]
+    app.answer_mode = 'program'
+    assert '#define TRAVEL_SPEED_MM_S 100 // Linear travel speed in mm/s' in app._answer_contract(category)[0]
+    template = '#define INITIAL_VALUE 5 // Working register initial value\nNOP\nSET I[1] ${INITIAL_VALUE}\nEND'
+    payload = {**example_payload(), 'code': template, 'language': 'rc5'}
+    status, answer = app._render_answer(payload, {'E1'}, category)
+    assert status == 'included'
+    assert answer.endswith(f'```rc5\n{template}\n```')
+
+    with pytest.raises(ValueError, match='Undefined process macro MISSING'):
+        app._render_answer({**payload, 'code': template.replace('${INITIAL_VALUE}', '${MISSING}')}, {'E1'}, category)
+
+
 def example_payload(supported=True):
     # Synthetic manual syntax; these are test fixtures, not controller examples.
     return dict(

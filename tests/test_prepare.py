@@ -99,5 +99,6 @@ def test_standalone_exports_all_real_source_modules(tmp_path):
     assert (destination / "core/dom/summary/task.py").is_file()
     assert (destination / "preprocessing/ocr/layout_bundle.py").is_file()
     assert (destination / "application/process_parameters.py").is_file()
+    assert (destination / "application/process_macros.py").is_file()
     for path in destination.rglob("*.py"):
         compile(path.read_text(), str(path), "exec")
