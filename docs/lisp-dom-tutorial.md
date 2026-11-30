@@ -17,7 +17,10 @@ installed, start JupyterLab from the repository root.
 uv run --no-sync jupyter lab --ServerApp.root_dir=. docs/lisp-dom-tutorial.ipynb
 ```
 
-Select **SoS** as the notebook kernel and run the cells from top to bottom.
+The setup installs `jupyterlab-sos` separately from the project lockfile.
+`--no-sync` launches JupyterLab in the prepared virtual environment and skips
+dependency syncing. Select **SoS** as the notebook kernel and run the cells
+from top to bottom.
 
 ## Prepare the checkout
 
