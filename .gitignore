@@ -189,31 +189,6 @@ cython_debug/
 !/db/task_rag_tests/question_with_tasks/questions.csv
 !/db/task_rag_tests/question_with_tasks/sampled_questions.csv
 /ribosome/*
-!/ribosome/core/
-/ribosome/core/*
-!/ribosome/core/dom/
-/ribosome/core/dom/*
-!/ribosome/core/dom/_tree_walk.hy
-!/ribosome/__init__.py
-!/ribosome/ollama_config.py
-!/ribosome/prepare.py
-!/ribosome/_modidx.py
-!/ribosome/preprocessing/
-/ribosome/preprocessing/*
-!/ribosome/preprocessing/__init__.py
-!/ribosome/preprocessing/ocr/
-/ribosome/preprocessing/ocr/*
-!/ribosome/preprocessing/ocr/__init__.py
-!/ribosome/preprocessing/ocr/audit_repair.py
-!/ribosome/preprocessing/ocr/layout_bundle.py
-!/ribosome/retrieval/
-/ribosome/retrieval/*
-!/ribosome/retrieval/__init__.py
-!/ribosome/retrieval/layout_rag.py
-!/ribosome/application/
-/ribosome/application/*
-!/ribosome/application/__init__.py
-!/ribosome/application/layout_rag.py
 /.python-version
 /log/
 # Private unverified chatbot response snapshots.
@@ -228,3 +203,6 @@ cython_debug/
 
 # Local corpora and generated assets, with an exception for the KRLU question bank.
 /assets/
+
+# local checked flag
+.last_checked
