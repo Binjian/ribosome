@@ -20,6 +20,7 @@ classifiers = [
 ]
 dependencies = [
     'fastcore',
+    'hy>=1.3.1,<2',
     'pandas',
     'numpy>=2.5.1,<3',
     'nbdev>=3',
@@ -73,6 +74,9 @@ version = { attr = "ribosome.__version__" }
 ribosome = "ribosome"
 # The notebook and the service share these index adapters and their relative imports.
 "ribosome.rag_utils" = "utils/rag"
+
+[tool.setuptools.package-data]
+"ribosome.core.dom" = ["_tree_walk.hy"]
 
 [tool.nbdev]
 clear_all = true

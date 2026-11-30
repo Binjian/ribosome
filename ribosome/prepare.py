@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+from shutil import copyfile
 
 from nbdev.export import nb_export
 
@@ -66,6 +67,12 @@ def prepare(source=None, destination=None, *, profile=None):
     if not modules:
         raise ValueError(f"No exportable Ribosome notebooks found in {notebooks}")
 
+    tree_module = destination / "core/dom/tree.py"
+    hy_destination = tree_module.with_name("_tree_walk.hy")
+    hy_source = source / "ribosome" / hy_destination.relative_to(destination)
+    if any(output == tree_module for _, output in modules) and not hy_source.is_file():
+        raise FileNotFoundError(f"Missing Hy DOM walker: {hy_source}")
+
     for notebook, output in modules:
         output.parent.mkdir(parents=True, exist_ok=True)
         parent = output.parent
@@ -77,6 +84,8 @@ def prepare(source=None, destination=None, *, profile=None):
                 break
             parent = parent.parent
         try:
+            if output == tree_module and hy_source.resolve() != hy_destination.resolve():
+                copyfile(hy_source, hy_destination)
             nb_export(str(notebook), lib_path=str(destination))
             compile(output.read_text(encoding="utf-8"), str(output), "exec")
         except Exception as exc:

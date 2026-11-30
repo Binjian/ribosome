@@ -189,6 +189,11 @@ cython_debug/
 !/db/task_rag_tests/question_with_tasks/questions.csv
 !/db/task_rag_tests/question_with_tasks/sampled_questions.csv
 /ribosome/*
+!/ribosome/core/
+/ribosome/core/*
+!/ribosome/core/dom/
+/ribosome/core/dom/*
+!/ribosome/core/dom/_tree_walk.hy
 !/ribosome/__init__.py
 !/ribosome/ollama_config.py
 !/ribosome/prepare.py

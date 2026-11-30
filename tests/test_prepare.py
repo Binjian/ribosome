@@ -97,6 +97,7 @@ def test_standalone_exports_all_real_source_modules(tmp_path):
     prepare(destination=destination, profile="standalone")
     assert (destination / "rag/object.py").is_file()
     assert (destination / "core/dom/summary/task.py").is_file()
+    assert (destination / "core/dom/_tree_walk.hy").is_file()
     assert (destination / "preprocessing/ocr/layout_bundle.py").is_file()
     assert (destination / "application/process_parameters.py").is_file()
     for path in destination.rglob("*.py"):
