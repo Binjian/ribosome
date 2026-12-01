@@ -5,6 +5,7 @@ from collections import Counter
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import nbformat
 import pandas as pd
@@ -151,6 +152,60 @@ def test_phases_route_both_models_and_reuse_cache(backend):
     ))
     assert resumed == report
     assert len(state.calls) == before
+
+
+def test_phase_progress_shows_both_hosts_while_requests_are_in_flight(monkeypatch):
+    displays = {}
+
+    def capture_progress(*, desc, **kwargs):
+        bar = displays[desc] = MagicMock()
+        bar.__enter__.return_value = bar
+        return bar
+
+    monkeypatch.setattr(batch, "tqdm", capture_progress)
+
+    async def embed():
+        await asyncio.sleep(0)
+
+    async def chat(*, question):
+        await asyncio.sleep(0)
+        if question == "second":
+            raise ConnectionError("test error")
+
+    async def run():
+        pool = batch._OllamaPool({host: SimpleNamespace(embed=embed, chat=chat) for host in HOSTS})
+        counts = dict.fromkeys(("first", "second"), 1)
+
+        async def retrieve(_question):
+            await pool.embed()
+            return {"status": "retrieved"}
+
+        async def answer(question):
+            try:
+                await pool.chat(question=question)
+            except RuntimeError:
+                return {"status": "error"}
+            return {"status": "answered"}
+
+        await batch._run_pending(list(counts), counts, 2, "Retrieval", retrieve, pool=pool)
+        await batch._run_pending(list(counts), counts, 2, "Generation", answer, pool=pool)
+        assert pool.on_activity is None
+
+    asyncio.run(run())
+
+    def live_statuses(phase):
+        return [call.args[0]["ollama"] for call in displays[phase].set_postfix.call_args_list
+                if call.kwargs["refresh"]]
+
+    first, second = [host.removeprefix("http://") for host in HOSTS]
+    retrieval = live_statuses("Retrieval")
+    assert retrieval[0].count(" idle ") == 2
+    assert any(f"{first} embedding" in status and f"{second} embedding" in status for status in retrieval)
+    generation = live_statuses("Generation")
+    assert any(f"{first} generating" in status and f"{second} generating" in status for status in generation)
+    assert generation[-1] == (
+        f"{first} idle (embed=1, gen=1, errors=0) | {second} idle (embed=1, gen=0, errors=1)"
+    )
 
 
 def test_phased_batches_retrieve_and_generate_unique_prompts_in_case_order(backend):

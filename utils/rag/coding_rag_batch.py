@@ -29,7 +29,7 @@ from .coding_rag import (
     ollama_coding_generator,
     open_coding_retriever,
 )
-from .generic_rag_batch import CORE_SHA256, SOURCES_SHA256, _OllamaPool, _run_pending
+from .generic_rag_batch import CORE_SHA256, SOURCES_SHA256, _OllamaPool, _batch_progress, _run_pending
 from .object_rag_evaluation import atomic_json, atomic_text, digest, read_json
 
 _FINISHED = {"complete", "needs_input", "host_only", "no_evidence", "invalid_answer"}
@@ -202,33 +202,39 @@ async def _run_phases(directory, rows, requests, selected, question_bank, indexe
         )
 
     local = [identifier for identifier in pending if requests[identifier].host_only]
-    if local:
-        await _run_pending(local, counts, workers, "Host interface", answer, reused=0)
-
     remaining = [identifier for identifier in pending if not requests[identifier].host_only]
-    if not remaining:
-        return
-    batch_size = phase_batch_size or len(remaining)
+    batch_size = phase_batch_size or max(1, len(remaining))
     total_batches = (len(remaining) + batch_size - 1) // batch_size
     rag = None
 
     async def retrieve(identifier):
         return await _retrieve_case(directory, identifier, requests[identifier], question_bank, rag)
 
-    async with AsyncExitStack() as stack:
-        for number, group in enumerate(batched(remaining, batch_size), 1):
-            label = f"{number}/{total_batches}"
-            missing = [identifier for identifier in group if not _retrieval_path(directory, identifier).is_file()]
-            if missing:
-                if rag is None:
-                    rag = open_coding_retriever(stack, indexes, embedder=pool)
-                await _run_pending(missing, counts, workers, f"Retrieval {label}", retrieve,
-                                   reused=len(group) - len(missing))
-            if number == total_batches:
-                await stack.aclose()
-            ready = [identifier for identifier in group if _retrieval_path(directory, identifier).is_file()]
-            if ready:
-                await _run_pending(ready, counts, workers, f"Generation {label}", answer, reused=0)
+    with _batch_progress(len(selected), reused=len(selected) - len(pending),
+                         batch_count=total_batches) as (record_questions, finish_batch):
+        if local:
+            await _run_pending(local, counts, workers, "Host interface", answer, reused=0, pool=pool,
+                               on_result=record_questions)
+
+        async with AsyncExitStack() as stack:
+            for number, group in enumerate(batched(remaining, batch_size), 1):
+                label = f"{number}/{total_batches}"
+                missing = [identifier for identifier in group
+                           if not _retrieval_path(directory, identifier).is_file()]
+                if missing:
+                    if rag is None:
+                        rag = open_coding_retriever(stack, indexes, embedder=pool)
+                    await _run_pending(missing, counts, workers, f"Retrieval {label}", retrieve,
+                                       reused=len(group) - len(missing), pool=pool)
+                if number == total_batches:
+                    await stack.aclose()
+                ready = [identifier for identifier in group if _retrieval_path(directory, identifier).is_file()]
+                if failed_retrievals := len(group) - len(ready):
+                    record_questions("error", failed_retrievals)
+                if ready:
+                    await _run_pending(ready, counts, workers, f"Generation {label}", answer, reused=0,
+                                       pool=pool, on_result=record_questions)
+                finish_batch()
 
 
 def restore(run_directory):

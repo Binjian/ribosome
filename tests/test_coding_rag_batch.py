@@ -1,11 +1,13 @@
 import asyncio
 import json
 from importlib import import_module
+from io import StringIO
 from types import SimpleNamespace
 
 import pandas as pd
 import pytest
 from ribosome.rag.generic import GenericRAGQueryResult, RAGEvidence
+from tqdm import tqdm
 
 pytest.importorskip("treesitter4robotcode.dialects", reason="requires the optional SIASUN parser")
 coding_rag = import_module("ribosome.rag_utils.coding_rag")
@@ -116,6 +118,38 @@ def backend(tmp_path, monkeypatch):
 
 def calls_for(state, operation):
     return [prompt for kind, prompt, _ in state.calls if kind == operation]
+
+
+def test_overall_progress_counts_questions_and_scheduled_batches_on_resume(backend, monkeypatch):
+    bars = []
+
+    def capture_progress(**kwargs):
+        progress = tqdm(**kwargs, file=StringIO())
+        if kwargs["desc"] == "Overall questions":
+            bars.append(progress)
+        return progress
+
+    shared_batch = import_module("ribosome.rag_utils.generic_rag_batch")
+    monkeypatch.setattr(shared_batch, "tqdm", capture_progress)
+
+    def run():
+        return asyncio.run(batch.evaluate(backend.root, backend.bank, backend.output, phase_batch_size=2))
+
+    backend.state.fail = ("embed", backend.prompts["0002"])
+    frame, _ = run()
+    assert frame.status.tolist() == ["complete", "error", "complete", "host_only"]
+
+    backend.state.fail = None
+    frame, _ = run()
+    assert frame.status.tolist() == ["complete", "complete", "complete", "host_only"]
+    run()
+
+    assert [(bar.initial, bar.n, bar.total) for bar in bars] == [(0, 4, 4), (3, 4, 4), (4, 4, 4)]
+    assert [dict(label.split("=", 1) for label in bar.postfix.split(", ")) for bar in bars] == [
+        {"batches": "2/2", "reused": "0", "retryable": "1"},
+        {"batches": "1/1", "reused": "3", "retryable": "0"},
+        {"batches": "0/0", "reused": "4", "retryable": "0"},
+    ]
 
 
 def test_coding_phases_use_both_hosts_and_preserve_single_question_answer(backend):

@@ -11,12 +11,13 @@ import sqlite3
 import traceback
 import unicodedata
 from collections import Counter
-from contextlib import AsyncExitStack, closing
+from contextlib import AsyncExitStack, closing, contextmanager
 from contextvars import ContextVar
 from hashlib import sha256
 from itertools import batched
 from pathlib import Path
 from time import perf_counter
+from urllib.parse import urlsplit
 
 import pandas as pd
 from dotenv import load_dotenv
@@ -211,8 +212,20 @@ class _OllamaPool:
     def __init__(self, clients):
         self.clients = clients
         self.slots = asyncio.Queue()
+        self.on_activity = None
+        self._activity = dict.fromkeys(clients, "idle")
+        self._counts = {host: Counter() for host in clients}
         for host in clients:
             self.slots.put_nowait(host)
+
+    def activity_status(self):
+        status = []
+        for host, activity in self._activity.items():
+            address = urlsplit(host if "://" in host else f"//{host}").netloc.rsplit("@", 1)[-1]
+            counts = self._counts[host]
+            status.append(f"{address} {activity} (embed={counts['embed']}, gen={counts['chat']}, "
+                          f"errors={counts['failed']})")
+        return " | ".join(status)
 
     async def check_models(self, *models):
         async def check(host, client):
@@ -239,12 +252,22 @@ class _OllamaPool:
     async def _request(self, operation, **kwargs):
         host = await self.slots.get()
         try:
-            return await getattr(self.clients[host], operation)(**kwargs)
+            self._activity[host] = {"embed": "embedding", "chat": "generating"}[operation]
+            if self.on_activity is not None:
+                self.on_activity()
+            response = await getattr(self.clients[host], operation)(**kwargs)
         except Exception as exc:
+            self._counts[host]["failed"] += 1
             detail = str(exc) or type(exc).__name__
             raise RuntimeError(f"Ollama {operation} at {host}: {detail}") from exc
+        else:
+            self._counts[host][operation] += 1
+            return response
         finally:
+            self._activity[host] = "idle"
             self.slots.put_nowait(host)
+            if self.on_activity is not None:
+                self.on_activity()
 
     async def embed(self, **kwargs):
         return await self._request("embed", **kwargs)
@@ -334,24 +357,66 @@ async def _run_prompt(rag, question, retrieve_only):
         TELEMETRY.reset(token)
 
 
-async def _run_pending(pending, prompts, workers, description, process, *, reused=None):
+@contextmanager
+def _batch_progress(total, *, reused, batch_count):
+    with tqdm(total=total, initial=reused, desc="Overall questions", unit="question") as progress:
+        batches = retryable = 0
+
+        def render_status(*, refresh=True):
+            progress.set_postfix(batches=f"{batches}/{batch_count}", reused=reused,
+                                 retryable=retryable, refresh=refresh)
+
+        def record_questions(status, count=1):
+            nonlocal retryable
+            if status in {"error", "manual_only"}:
+                retryable += count
+            render_status(refresh=False)
+            progress.update(count)
+
+        def finish_batch():
+            nonlocal batches
+            batches += 1
+            render_status()
+
+        render_status()
+        yield record_questions, finish_batch
+
+
+async def _run_pending(pending, prompts, workers, description, process, *, reused=None, pool=None,
+                       on_result=None):
     queue = iter(pending)
     if reused is None:
         reused = len(prompts) - len(pending)
     with tqdm(total=len(pending) + reused, initial=reused, desc=description, unit="prompt") as progress:
         failed = 0
 
+        def render_status(*, refresh=True):
+            status = dict(reused=reused, failed_cases=failed)
+            if pool is not None:
+                status["ollama"] = pool.activity_status()
+            progress.set_postfix(status, refresh=refresh)
+
         async def worker():
             nonlocal failed
             for question in queue:
                 result = await process(question)
-                failed += prompts[question] if result["status"] == "error" else 0
-                progress.set_postfix(reused=reused, failed_cases=failed, refresh=False)
+                status = result["status"]
+                failed += prompts[question] if status == "error" else 0
+                render_status(refresh=False)
                 progress.update()
+                if on_result is not None:
+                    on_result(status)
 
-        async with asyncio.TaskGroup() as group:
-            for _ in range(min(workers, len(pending))):
-                group.create_task(worker())
+        try:
+            if pool is not None:
+                pool.on_activity = render_status
+                render_status()
+            async with asyncio.TaskGroup() as group:
+                for _ in range(min(workers, len(pending))):
+                    group.create_task(worker())
+        finally:
+            if pool is not None:
+                pool.on_activity = None
 
 
 async def _run_phases(directory, pending, prompts, workers, open_rag, generate, *, phase_batch_size=None):
