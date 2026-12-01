@@ -17,7 +17,7 @@ from io import StringIO
 from pathlib import Path
 from statistics import mean, quantiles
 
-from utils.rag.object_rag_evaluation import atomic_json, atomic_text, digest
+from .object_rag_evaluation import atomic_json, atomic_text, digest
 
 ROOT = Path(__file__).resolve().parents[2]
 SEED = 20261126
