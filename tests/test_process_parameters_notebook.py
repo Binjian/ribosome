@@ -39,9 +39,20 @@ def exported_package(tmp_path):
     return tmp_path
 
 
+def run_isolated(script, cwd, *arguments):
+    # -I drops cwd and PYTHONPATH. Pass the parser paths resolved by pytest.
+    parser_paths = list(dict.fromkeys(
+        str(Path(sys.modules[module].__file__).resolve().parents[1])
+        for module in ('treesitter4robotcode', 'tree_sitter_siasun', 'tree_sitter')
+    ))
+    bootstrap = f'import sys\nsys.path[:0] = {parser_paths!r}\n'
+    return subprocess.run(
+        [sys.executable, '-I', '-c', bootstrap + script, *map(str, arguments)],
+        cwd=cwd, capture_output=True, text=True, check=True,
+    )
+
+
 def isolated_script(exported_package, script, *arguments):
-    # -I drops cwd/PYTHONPATH import shortcuts. Only the fresh exported package
-    # is inserted, while parser/checker dependencies come from the environment.
     bootstrap = """
 import importlib.abc
 from pathlib import Path
@@ -63,10 +74,7 @@ def no_network(*args, **kwargs):
 socket.socket.connect = no_network
 socket.create_connection = no_network
 """
-    return subprocess.run(
-        [sys.executable, "-I", "-c", bootstrap + script, str(exported_package), *map(str, arguments)],
-        cwd=exported_package, capture_output=True, text=True, check=True,
-    )
+    return run_isolated(bootstrap + script, exported_package, exported_package, *arguments)
 
 
 def test_clean_export_imports_and_generates_without_backend_or_example_execution(exported_package):
@@ -155,8 +163,5 @@ for name, report in reports.items():
     assert report['parsed_parameters'] == expected
 print('complete code-generation notebook passed')
 """
-    result = subprocess.run(
-        [sys.executable, "-I", "-c", script, str(backend), str(tmp_path)],
-        cwd=tmp_path, capture_output=True, text=True, check=True,
-    )
+    result = run_isolated(script, tmp_path, backend, tmp_path)
     assert result.stdout.strip().endswith("complete code-generation notebook passed")

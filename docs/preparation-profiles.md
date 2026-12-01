@@ -48,5 +48,12 @@ does not choose a branch or update the submodule.
 
 To validate a checkout, run `uv run pytest`. Its session hook prepares ignored
 exports needed by the complete standalone suite, irrespective of the selected
-application preparation profile. Run backend integration tests in llm-backend's
-environment after preparing with `--profile llm-backend`.
+application preparation profile. Parser tests use an installed
+`treesitter4robotcode` if available, or discover `../treesitter4robotcode`
+with its `vendors/tree-sitter-siasun` submodule initialized. In the sibling
+layout, pytest reuses compatible native bindings from the parser's `.venv`
+when available or prepares them with uv in a temporary directory. Without
+an installed parser or an initialized sibling checkout, parser tests skip.
+
+Run backend integration tests in llm-backend's environment after preparing with
+`--profile llm-backend`.

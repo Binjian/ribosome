@@ -7,7 +7,7 @@ import pandas as pd
 import pytest
 from ribosome.rag.generic import GenericRAGQueryResult, RAGEvidence
 
-pytest.importorskip("treesitter4robotcode", reason="requires the optional SIASUN parser")
+pytest.importorskip("treesitter4robotcode.dialects", reason="requires the optional SIASUN parser")
 coding_rag = import_module("ribosome.rag_utils.coding_rag")
 batch = import_module("ribosome.rag_utils.coding_rag_batch")
 
