@@ -239,9 +239,10 @@ class LayoutRAGApplication:
         *,
         query_embedding: Sequence[float] | None = None,
         limit: int | None = None,
+        document_ids: Sequence[str] | None = None,
     ) -> LayoutRAGQueryResult:
         """Retrieve exact evidence and ordered citation payloads."""
-        if not query.strip():
+        if not query.strip() or (document_ids is not None and not document_ids):
             return LayoutRAGQueryResult(query, (), ())
         if query_embedding is not None and self.dense_index is None:
             raise ValueError("a query embedding was supplied without a dense index")
@@ -256,6 +257,7 @@ class LayoutRAGApplication:
             query,
             query_embedding=vector,
             limit=limit,
+            **({"document_ids": document_ids} if document_ids is not None else {}),
         )
         citations = tuple(
             CitationAssembler.citation_payload(item) for item in evidence

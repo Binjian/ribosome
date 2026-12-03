@@ -122,6 +122,41 @@ def test_task_candidate_preserves_program_and_relocated_source():
     assert candidate.metadata["task_source_id"] == "91"
 
 
+def test_expanded_candidate_filters_dense_lexical_and_exact_sources():
+    vision = "/assets/code-docs.4.0/.md/vision_semantics.json"
+    operation = "/assets/code-docs.5.0/.md/operation_semantics.json"
+    table = "<table><tr><td>MOVS</td><td>功能</td><td>格式</td></tr></table>"
+    mapping = [
+        dict(key=canonical(path)[0], profile=canonical(path)[1], revision="A-1", category=category)
+        for path, category in ((vision, "vision"), (operation, "general_operation"))
+    ]
+    with closing(sqlite3.connect(":memory:")) as db:
+        _catalog(db, vision, (_record("vision", "table", table),))
+        db.execute("INSERT INTO active_documents VALUES ('doc-2', 'other')")
+        db.execute("INSERT INTO generations VALUES ('other', ?)", (operation,))
+        records = (dict(id="doc-2", attributes={"title": "操作手册"}),
+                   dict(_record("operation", "table", table), document_id="doc-2"))
+        for record in records:
+            db.execute("INSERT INTO objects VALUES ('other', ?, ?, ?)", (
+                record["id"], json.dumps(record), record.get("vector_id"),
+            ))
+        result = {"ids": [["vector-vision"]], "distances": [[0.1]]}
+        app = _app(db, mapping, result)
+        with closing(ObjectCandidates(app, "object")) as source:
+            selected, = asyncio.run(source.candidates(
+                "MOVS", limit=4, query_embedding=[1, 0], category="vision", profile="4.0",
+            ))
+            assert selected.metadata["category"] == "vision"
+            assert selected.metadata["profile"] == "4.0"
+            assert set(selected.metadata["ranks"]) == {"dense", "lexical", "exact"}
+            assert app.collection.query.call_args.kwargs["where"]["$and"][0] == {
+                "generation_id": {"$in": ["current"]},
+            }
+            assert not asyncio.run(source.candidates(
+                "MOVS", limit=4, query_embedding=[1, 0], category="vision", profile="5.0",
+            ))
+
+
 def test_ocr_candidate_rebuilds_compact_citation_from_its_actual_regions(tmp_path):
     bundle = build_synthetic_bundle(tmp_path / "bundle", with_pdf=False)
     ingestion = ingest_layout_bundle(bundle["layout"], reconcile_native_text=False)

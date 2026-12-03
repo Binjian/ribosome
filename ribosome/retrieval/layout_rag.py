@@ -709,9 +709,12 @@ class SQLiteRetrievalRecordStore:
         limit: int = 30,
         max_query_characters: int = _DEFAULT_MAX_QUERY_CHARACTERS,
         max_query_terms: int = _DEFAULT_MAX_QUERY_TERMS,
+        document_ids: Sequence[str] | None = None,
     ) -> tuple[tuple[str, float], ...]:
-        if not query.strip() or limit <= 0:
+        if not query.strip() or limit <= 0 or (document_ids is not None and not document_ids):
             return ()
+        documents = tuple(document_ids or ())
+        scope = f" AND c.document_id IN ({','.join('?' for _ in documents)})" if documents else ""
         scores: dict[str, float] = {}
         for term in _query_terms(
             query,
@@ -719,8 +722,9 @@ class SQLiteRetrievalRecordStore:
             max_terms=max_query_terms,
         ):
             for row in self.connection.execute(
-                "SELECT e.chunk_id FROM exact_terms e JOIN chunks c ON c.chunk_id=e.chunk_id WHERE e.term=? AND c.pipeline_version=? AND c.indexable=1",
-                (term, pipeline_version),
+                "SELECT e.chunk_id FROM exact_terms e JOIN chunks c ON c.chunk_id=e.chunk_id "
+                "WHERE e.term=? AND c.pipeline_version=? AND c.indexable=1" + scope,
+                (term, pipeline_version, *documents),
             ):
                 scores[row[0]] = scores.get(row[0], 0.0) + 4.0
         phrase = self._fts_phrase(query, max_characters=max_query_characters)
@@ -734,9 +738,10 @@ class SQLiteRetrievalRecordStore:
             try:
                 rows = self.connection.execute(
                     "SELECT chunks_fts.chunk_id, bm25(chunks_fts,0.0,1.0,0.8,2.0,2.0) AS rank "
-                    "FROM chunks_fts JOIN chunks ON chunks.chunk_id=chunks_fts.chunk_id "
-                    "WHERE chunks_fts MATCH ? AND chunks.pipeline_version=? AND chunks.indexable=1 ORDER BY rank LIMIT ?",
-                    (fts_query, pipeline_version, limit),
+                    "FROM chunks_fts JOIN chunks c ON c.chunk_id=chunks_fts.chunk_id "
+                    "WHERE chunks_fts MATCH ? AND c.pipeline_version=? AND c.indexable=1"
+                    + scope + " ORDER BY rank LIMIT ?",
+                    (fts_query, pipeline_version, *documents, limit),
                 ).fetchall()
             except sqlite3.OperationalError:
                 rows = []
@@ -749,10 +754,10 @@ class SQLiteRetrievalRecordStore:
             like = f"%{escaped}%"
             for rank, row in enumerate(
                 self.connection.execute(
-                    "SELECT chunk_id FROM chunks WHERE pipeline_version=? AND indexable=1 "
+                    "SELECT chunk_id FROM chunks c WHERE pipeline_version=? AND indexable=1 "
                     "AND (exact_text LIKE ? ESCAPE '\\' OR section_path LIKE ? ESCAPE '\\') "
-                    "ORDER BY reading_order LIMIT ?",
-                    (pipeline_version, like, like, limit),
+                    + scope + " ORDER BY reading_order LIMIT ?",
+                    (pipeline_version, like, like, *documents, limit),
                 ),
                 1,
             ):
@@ -767,8 +772,9 @@ class SQLiteRetrievalRecordStore:
         limit: int = 15,
         max_query_characters: int = _DEFAULT_MAX_QUERY_CHARACTERS,
         max_query_terms: int = _DEFAULT_MAX_QUERY_TERMS,
+        document_ids: Sequence[str] | None = None,
     ) -> tuple[tuple[str, float], ...]:
-        if not query.strip() or limit <= 0:
+        if not query.strip() or limit <= 0 or (document_ids is not None and not document_ids):
             return ()
         phrase = self._fts_phrase(query, max_characters=max_query_characters)
         term_query = self._fts_term_query(
@@ -779,10 +785,16 @@ class SQLiteRetrievalRecordStore:
         fts_query = term_query or phrase
         if not fts_query:
             return ()
+        documents = tuple(document_ids or ())
+        scope = ""
+        if documents:
+            scope = (" AND parent_id IN (SELECT parent_id FROM parents WHERE pipeline_version=? "
+                     f"AND document_id IN ({','.join('?' for _ in documents)}))")
         try:
             rows = self.connection.execute(
-                "SELECT parent_id, bm25(parents_fts) AS rank FROM parents_fts WHERE parents_fts MATCH ? AND pipeline_version=? ORDER BY rank LIMIT ?",
-                (fts_query, pipeline_version, limit),
+                "SELECT parent_id, bm25(parents_fts) AS rank FROM parents_fts "
+                "WHERE parents_fts MATCH ? AND pipeline_version=?" + scope + " ORDER BY rank LIMIT ?",
+                (fts_query, pipeline_version, *((pipeline_version, *documents) if documents else ()), limit),
             ).fetchall()
         except sqlite3.OperationalError:
             rows = []
@@ -863,11 +875,12 @@ class ChromaDenseIndex:
             ]
         }
 
-    def _query_where(self) -> dict[str, Any]:
+    def _query_where(self, document_ids: Sequence[str] | None = None) -> dict[str, Any]:
         return {
             "$and": [
                 {"pipeline_version": self.pipeline_version},
                 {"embedding_model": self.embedding_model},
+                *([{"document_id": {"$in": list(document_ids)}}] if document_ids else []),
             ]
         }
 
@@ -1051,11 +1064,17 @@ class ChromaDenseIndex:
             for identifier, distance in zip(ids, distances)
         )
 
-    def query_children(self, query_embedding: Sequence[float], *, limit: int) -> tuple[tuple[str, float], ...]:
-        return self._query(self.children, query_embedding, limit, where=self._query_where())
+    def query_children(self, query_embedding: Sequence[float], *, limit: int,
+                       document_ids: Sequence[str] | None = None) -> tuple[tuple[str, float], ...]:
+        if document_ids is not None and not document_ids:
+            return ()
+        return self._query(self.children, query_embedding, limit, where=self._query_where(document_ids))
 
-    def query_parents(self, query_embedding: Sequence[float], *, limit: int) -> tuple[tuple[str, float], ...]:
-        return self._query(self.parents, query_embedding, limit, where=self._query_where())
+    def query_parents(self, query_embedding: Sequence[float], *, limit: int,
+                      document_ids: Sequence[str] | None = None) -> tuple[tuple[str, float], ...]:
+        if document_ids is not None and not document_ids:
+            return ()
+        return self._query(self.parents, query_embedding, limit, where=self._query_where(document_ids))
 
 
 class OllamaEmbeddingProvider:
@@ -1254,14 +1273,16 @@ class HybridRetriever:
         *,
         query_embedding: Sequence[float] | None = None,
         limit: int | None = None,
+        document_ids: Sequence[str] | None = None,
     ) -> tuple[SearchHit, ...]:
         config = self.config
-        if not query.strip():
+        if not query.strip() or (document_ids is not None and not document_ids):
             return ()
         bounded_query = unicodedata.normalize("NFKC", query)[: config.max_query_characters]
         result_limit = config.result_limit if limit is None else limit
         if result_limit <= 0:
             return ()
+        scope = {"document_ids": document_ids} if document_ids is not None else {}
         channels: dict[str, list[str]] = {}
         channels["lexical"] = self._ids(
             self.store.search_lexical(
@@ -1270,6 +1291,7 @@ class HybridRetriever:
                 limit=config.lexical_top_k,
                 max_query_characters=config.max_query_characters,
                 max_query_terms=config.max_query_terms,
+                **scope,
             )
         )
         lexical_parents = self._ids(
@@ -1279,17 +1301,18 @@ class HybridRetriever:
                 limit=config.dense_parent_top_k,
                 max_query_characters=config.max_query_characters,
                 max_query_terms=config.max_query_terms,
+                **scope,
             )
         )
         if lexical_parents:
             channels["lexical_parent"] = self._parent_candidates(bounded_query, lexical_parents)
         if self.dense_index is not None and query_embedding is not None:
             dense_children = self._ids(
-                self.dense_index.query_children(query_embedding, limit=config.dense_child_top_k)
+                self.dense_index.query_children(query_embedding, limit=config.dense_child_top_k, **scope)
             )
             channels["dense_child"] = dense_children
             dense_parents = self._ids(
-                self.dense_index.query_parents(query_embedding, limit=config.dense_parent_top_k)
+                self.dense_index.query_parents(query_embedding, limit=config.dense_parent_top_k, **scope)
             )
             channels["dense_parent"] = self._parent_candidates(
                 bounded_query,
@@ -1323,6 +1346,8 @@ class HybridRetriever:
             record = self.store.get_record(chunk_id)
             if record is not None and record.indexable:
                 if record.pipeline_version != config.pipeline_version:
+                    continue
+                if document_ids is not None and record.document_id not in document_ids:
                     continue
                 adjusted_score = score
                 if record.content_type == "figure" and "visual" not in ranks[chunk_id] and not _VISUAL_QUERY_RE.search(bounded_query):
@@ -1382,10 +1407,12 @@ class HybridRetriever:
         *,
         query_embedding: Sequence[float] | None = None,
         limit: int | None = None,
+        document_ids: Sequence[str] | None = None,
     ) -> tuple[Evidence, ...]:
+        scope = {"document_ids": document_ids} if document_ids is not None else {}
         return tuple(
             self.expander.expand(hit)
-            for hit in self.retrieve(query, query_embedding=query_embedding, limit=limit)
+            for hit in self.retrieve(query, query_embedding=query_embedding, limit=limit, **scope)
         )
 
 # %% ../../nbs/04.retrieval.layout_rag.ipynb #retrieval-citation-eval

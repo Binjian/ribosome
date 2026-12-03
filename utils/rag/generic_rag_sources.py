@@ -266,10 +266,11 @@ class ObjectCandidates:
         if self.lexical is not None:
             try:
                 self.lexical.execute(
-                    "CREATE VIRTUAL TABLE passages USING fts5(title, heading, content, tokenize = 'unicode61')"
+                    "CREATE VIRTUAL TABLE passages USING fts5(title, heading, content, generation UNINDEXED, "
+                    "tokenize = 'unicode61')"
                 )
                 self.lexical.executemany(
-                    "INSERT INTO passages(rowid, title, heading, content) VALUES (?, ?, ?, ?)",
+                    "INSERT INTO passages(rowid, title, heading, content, generation) VALUES (?, ?, ?, ?, ?)",
                     self._lexical_rows(),
                 )
             except BaseException:
@@ -308,32 +309,34 @@ class ObjectCandidates:
             content = record["content"]
             if record["type"] == "table" and len(content) > _TABLE_EXCERPT_LIMIT and self.rows[key]:
                 content = record.get("summary") or content[:_TABLE_EXCERPT_LIMIT]
-            yield (position, *(" ".join(_lexical_tokens(text)) for text in (title, heading, content)))
+            yield (position, *(" ".join(_lexical_tokens(text)) for text in (title, heading, content)), key[0])
 
-    def _lexical(self, prompt, limit):
+    def _lexical(self, prompt, limit, generations=None):
         if self.lexical is None:
             return []
         terms = tuple(dict.fromkeys(_lexical_tokens(prompt[:2048])))[:128]
         if not terms:
             return []
+        scope = f" AND generation IN ({','.join('?' for _ in generations)})" if generations else ""
         rows = self.lexical.execute(
-            "SELECT rowid FROM passages WHERE passages MATCH ? "
-            "ORDER BY bm25(passages, 3.0, 2.0, 1.0), rowid LIMIT ?",
-            (" OR ".join(f'"{term}"' for term in terms), limit),
+            "SELECT rowid FROM passages WHERE passages MATCH ?" + scope
+            + " ORDER BY bm25(passages, 3.0, 2.0, 1.0), rowid LIMIT ?",
+            (" OR ".join(f'"{term}"' for term in terms), *(generations or ()), limit),
         )
         return [self.keys[position - 1] for position, in rows]
 
-    def _dense(self, vector, limit):
+    def _dense(self, vector, limit, generations=None):
         if not self.vectors:
             return []
         if len(vector) != self.app.dimension or not all(map(math.isfinite, vector)) or not any(vector):
             raise ValueError("Invalid query vector")
         matches = []
-        for start in range(0, len(self.vector_generations), 100):
-            generations = self.vector_generations[start:start + 100]
+        generations = self.vector_generations if generations is None else generations
+        for start in range(0, len(generations), 100):
+            batch = generations[start:start + 100]
             # Filter inactive records at the store and discard ineligible nested rows.
             where = {"$and": [
-                {"generation_id": {"$in": generations}}, {"object_type": {"$in": self.vector_types}},
+                {"generation_id": {"$in": batch}}, {"object_type": {"$in": self.vector_types}},
             ]}
             requested = min(limit * 4, len(self.vectors))
             while True:
@@ -349,9 +352,12 @@ class ObjectCandidates:
                 requested = min(requested * 2, len(self.vectors))
         return [key for _, key in sorted(matches)[:limit]]
 
-    def _exact(self, prompt, dense, lexical, limit):
+    def _exact(self, prompt, dense, lexical, limit, allowed_generations=None):
         commands = tuple(dict.fromkeys(_COMMAND.findall(prompt)))
-        candidates = list(dict.fromkeys(key for command in commands for key in self.definitions[command]))
+        candidates = list(dict.fromkeys(
+            key for command in commands for key in self.definitions[command]
+            if allowed_generations is None or key[0] in allowed_generations
+        ))
         if not candidates:
             return []
         # Explicit definitions survive candidate collection and keep real revision ties.
@@ -417,14 +423,27 @@ class ObjectCandidates:
                             task_content_digest=digest(record["content"]))
         return RAGEvidence(self.source, "\n".join(parts), citation, metadata)
 
-    async def candidates(self, prompt, *, limit, query_embedding=None):
+    async def candidates(self, prompt, *, limit, query_embedding=None, category=None, profile=None):
+        generations = None
+        if category is not None or profile is not None:
+            generations = sorted({
+                generation for (generation, _), manual in self.manuals.items()
+                if (category is None or manual["category"] == category)
+                and (profile is None or manual["profile"] == profile)
+            })
+            if not generations:
+                return ()
         if query_embedding is None and self.vectors:
             response = await self.app.embedder.embed(model=self.app.embed_model, input=prompt)
             query_embedding = response["embeddings"][0]
         by_channel = {
-            "dense": self._dense(query_embedding, limit), "lexical": self._lexical(prompt, limit),
+            "dense": self._dense(query_embedding, limit, generations),
+            "lexical": self._lexical(prompt, limit, generations),
         }
-        by_channel["exact"] = self._exact(prompt, by_channel["dense"], by_channel["lexical"], limit)
+        by_channel["exact"] = self._exact(
+            prompt, by_channel["dense"], by_channel["lexical"], limit,
+            set(generations) if generations is not None else None,
+        )
         ranked = defaultdict(dict)
         for channel, keys in by_channel.items():
             for rank, key in enumerate(keys, 1):
@@ -442,8 +461,9 @@ class OCRCandidates:
     def __init__(self, app):
         self.app = app
 
-    async def candidates(self, prompt, *, limit, query_embedding=None):
-        result = await self.app.query(prompt, query_embedding=query_embedding, limit=limit)
+    async def candidates(self, prompt, *, limit, query_embedding=None, document_ids=None):
+        scope = {"document_ids": document_ids} if document_ids is not None else {}
+        result = await self.app.query(prompt, query_embedding=query_embedding, limit=limit, **scope)
         candidates = []
         for rank, (item, payload) in enumerate(zip(result.evidence, result.citations, strict=True), 1):
             record = item.hit.record

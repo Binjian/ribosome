@@ -26,8 +26,13 @@ from ribosome.retrieval.layout_rag import (
 from setuptools.config.pyprojecttoml import read_configuration
 
 
-def _result(tmp_path):
+def _result(tmp_path, *, document_code=None):
     bundle = build_synthetic_bundle(tmp_path / "bundle", with_pdf=False)
+    if document_code:
+        payload = json.loads(bundle["layout"].read_text(encoding="utf-8"))
+        payload["pages"][0]["regions"][2]["content"] = document_code
+        payload["pages"][0]["regions"][2]["raw_content"] = document_code
+        bundle["layout"].write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     return ingest_layout_bundle(bundle["layout"], reconcile_native_text=False)
 
 
@@ -266,12 +271,7 @@ def test_fts_matches_reordered_noncontiguous_terms(tmp_path):
 
 def test_page_diversity_is_scoped_by_document(tmp_path):
     first = _result(tmp_path / "first")
-    second_bundle = build_synthetic_bundle(tmp_path / "second" / "bundle", with_pdf=False)
-    payload = json.loads(second_bundle["layout"].read_text(encoding="utf-8"))
-    payload["pages"][0]["regions"][2]["content"] = "SX000002-A/1"
-    payload["pages"][0]["regions"][2]["raw_content"] = "SX000002-A/1"
-    second_bundle["layout"].write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-    second = ingest_layout_bundle(second_bundle["layout"], reconcile_native_text=False)
+    second = _result(tmp_path / "second", document_code="SX000002-A/1")
     assert first.document.document_id != second.document.document_id
 
     config = LayoutRAGConfig(result_limit=2, max_hits_per_parent=1, max_hits_per_page=1)
@@ -281,6 +281,37 @@ def test_page_diversity_is_scoped_by_document(tmp_path):
         hits = HybridRetriever(store, config=config).retrieve("Motion command exact syntax", limit=2)
         assert len(hits) == 2
         assert len({hit.record.document_id for hit in hits}) == 2
+
+
+def test_document_filter_applies_before_lexical_and_dense_limits(tmp_path):
+    first = _result(tmp_path / "first")
+    second = _result(tmp_path / "second", document_code="SX000002-A/1")
+    scope = {"document_ids": (second.document.document_id,)}
+
+    with SQLiteRetrievalRecordStore() as store:
+        dense = ChromaDenseIndex(chromadb.EphemeralClient(), embedding_model="document-scope")
+        index = HybridIndexer(store, dense)
+        asyncio.run(index.index(first, embedder=lambda texts: [[1.0, 0.0] for _ in texts]))
+        asyncio.run(index.index(second, embedder=lambda texts: [[0.0, 1.0] for _ in texts]))
+
+        assert store.search_lexical("MOVS", limit=1, **scope)[0][0] in {
+            record.chunk_id for record in second.records
+        }
+        assert store.search_parents("MOVS", limit=1, **scope)[0][0] in {
+            section.parent_id for section in second.sections
+        }
+        assert dense.query_children([1.0, 0.0], limit=1, **scope)[0][0] in {
+            record.chunk_id for record in second.records
+        }
+        assert dense.query_parents([1.0, 0.0], limit=1, **scope)[0][0] in {
+            section.parent_id for section in second.sections
+        }
+        assert not store.search_lexical("MOVS", document_ids=[])
+        assert not store.search_parents("MOVS", document_ids=[])
+        hits = HybridRetriever(store, dense_index=dense).retrieve(
+            "MOVS", query_embedding=[1.0, 0.0], limit=1, **scope,
+        )
+        assert hits and hits[0].record.document_id == second.document.document_id
 
 
 def test_page_visual_mapping_prefers_visual_evidence_and_config_is_validated(tmp_path):
