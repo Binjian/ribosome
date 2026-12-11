@@ -194,9 +194,10 @@ no login or chatbot requests and creates no output directories or lock files.
 .venv/bin/python utils/krl/collect_krl_qa.py --max-questions 1
 ```
 
-Live runs read credentials from `utils/krl/.env`, beside `collect_krl_qa.py`,
-regardless of the current working directory. Use these exact variable names
-(`ACCOUT` is the expected spelling):
+Live runs read credentials from `utils/krl/.env` beside `collect_krl_qa.py`.
+When a vendored collector has no local file, it uses `utils/krl/.env` from the
+checkout that owns the linked `assets/KUKA` directory. Use these exact variable
+names (`ACCOUT` is the expected spelling):
 
 ```dotenv
 KUKACENTER_ACCOUT=your-account
@@ -227,11 +228,10 @@ uv pip install --python .venv/bin/python 'ddddocr>=1.6,<2'
 
 Each command runs its own collection; choose the mode you need. OCR runs on the
 downloaded image locally, preserving character case, the challenge UUID, and the
-existing HTTP session. No CAPTCHA prompt is shown in this mode. Credentials still
-come from the settings above. OCR output must be exactly four ASCII letters or
-digits. An OCR error ends the attempt before the login POST. If login fails,
-the next attempt fetches a fresh challenge. OCR can misread characters and
-produce a code that the site rejects.
+existing HTTP session. OCR output must be exactly four ASCII letters or digits.
+An OCR error ends the attempt before the login POST. If CAS rejects the
+automatic submission, an interactive run offers one fresh CAPTCHA for manual
+entry. A second rejection or a rejection in a non-interactive run stops collection.
 
 The standalone helper accepts an image URL, a local path, or a `file://` URL and
 prints only the recognized code plus a newline to stdout (errors go to stderr,
@@ -511,7 +511,7 @@ idempotent; a different answer for an existing sample is rejected.
 
 | Symptom | Next step |
 | --- | --- |
-| Login fails | The next attempt fetches a fresh CAPTCHA. If login keeps failing, stop the run and check the account and CAPTCHA. |
+| CAS rejects login | Check the configured account and password. Run interactively to enter a fresh CAPTCHA. |
 | HTTP 463 at `/api-b/program_assistant/api/sign` | Update the collector and rerun. Main-site service requests need the frontend's `/api` proxy prefix: `/api/api-b/program_assistant/api/sign`. Completed pairs are reused. |
 | `ConnectionError` or HTTP timeout | If step retries are exhausted, the CLI backs off and resumes. Check connectivity or the configured proxy if failures persist. Increase `--answer-timeout` if generation needs longer silent intervals. |
 | `SSLError` | A TLS connection that closes or resets uses the affected step's retry budget. Certificate verification failures and other TLS errors stop collection. Check the certificate or proxy configuration if the log reports a verification failure. |

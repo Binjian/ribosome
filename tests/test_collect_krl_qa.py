@@ -13,6 +13,7 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from http.client import HTTPResponse
 from io import BytesIO
 from pathlib import Path
@@ -703,6 +704,76 @@ def test_login_post_is_never_replayed_after_a_tls_disconnect(stage, monkeypatch,
     assert "private-token" not in str(error.value) + caplog.text
 
 
+@pytest.mark.parametrize("status", [200, 401])
+def test_cas_login_rejection_stops_noninteractive_collection(status, tmp_path, monkeypatch, caplog, capsys):
+    questions = tmp_path / "questions.md"
+    questions.write_text("## 0019 工艺步骤\n\n完整问题\n", encoding="utf-8")
+    output = tmp_path / "qa.md"
+    rejected = Response(
+        status=status, url=LOGIN_URL, text=FORM + "<p>private-response-content</p>", content_type="text/html",
+    )
+    session = Session([
+        Response(url=LOGIN_URL, text=FORM), Response(content_type="image/png", content=b"first-challenge"),
+        rejected,
+    ])
+    delays = []
+    monkeypatch.setattr(requests, "Session", lambda: session)
+    monkeypatch.setattr(collector, "load_credentials", lambda *_: ("test-user", "private-password"))
+    monkeypatch.setattr(collector, "solve_captcha", lambda _: "aB27")
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: False))
+    monkeypatch.setattr(builtins, "input", lambda *_: pytest.fail("noninteractive fallback requested input"))
+    monkeypatch.setattr(collector.time, "sleep", delays.append)
+
+    assert collector.main([
+        "--questions", str(questions), "--output", str(output), "--auto-captcha",
+        "--concurrency", "1", "--retries", "1",
+    ], retry_failed_runs=True) == 1
+    assert len(session.calls) == 3 and session.calls[-1][:2] == ("POST", LOGIN_URL)
+    assert rejected.closed and not delays and not output.exists()
+    captured = capsys.readouterr()
+    diagnostics = caplog.text + captured.out + captured.err
+    assert "private-password" not in diagnostics and "private-response-content" not in diagnostics
+
+
+@pytest.mark.parametrize("accept_second", [True, False])
+def test_auto_captcha_login_retries_interactively_with_a_fresh_challenge(accept_second, monkeypatch, capsys):
+    signature = {"uuid": "account-uuid", "timestamp": 123, "nonceStr": "nonce", "sign": "signature"}
+    second_form = FORM.replace("flow&amp;token", "fresh-flow")
+    responses = [
+        Response(url=LOGIN_URL, text=FORM), Response(content_type="image/png", content=b"first-challenge"),
+        Response(status=401, url=LOGIN_URL),
+        Response(url=LOGIN_URL, text=second_form), Response(content_type="image/png", content=b"new-challenge"),
+    ]
+    responses.extend([Response(), api(signature), api({})] if accept_second else [Response(status=401, url=LOGIN_URL)])
+    session = Session(responses)
+    prompts, recognized = [], []
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
+
+    def recognize(image):
+        recognized.append(image)
+        return "aB27"
+
+    def enter(prompt):
+        prompts.append(prompt)
+        return "XY12"
+
+    monkeypatch.setattr(collector, "solve_captcha", recognize)
+    monkeypatch.setattr(builtins, "input", enter)
+    client = collector.KukaClient(session, auto_captcha=True)
+    if accept_second:
+        client.login("test-user", "private-password", accept_terms=True)
+    else:
+        with pytest.raises(collector.LoginRejectedError):
+            client.login("test-user", "private-password", accept_terms=True)
+
+    first, second = [options["data"] for method, url, options in session.calls if method == "POST" and url == LOGIN_URL]
+    assert (first["captcha"], second["captcha"]) == ("aB27", "XY12")
+    assert (first["execution"], second["execution"]) == ("flow&token", "fresh-flow")
+    assert first["uuid"] != second["uuid"]
+    assert recognized == [b"first-challenge"] and len(prompts) == 1
+    assert not session.responses and "private-password" not in capsys.readouterr().out
+
+
 def test_declining_terms_never_sends_credentials_or_requests_captcha(monkeypatch):
     session = Session([Response(url=LOGIN_URL, text=FORM)])
     monkeypatch.setattr(builtins, "input", lambda prompt: "no")
@@ -1339,6 +1410,82 @@ def test_cli_passes_dotenv_credentials_to_login_without_logging_secrets(tmp_path
     assert collector.main(["--questions", str(questions), "--output", str(tmp_path / "qa.md")]) == 0
     assert logins == [("file-account", "file-password")]
     assert "file-password" not in caplog.text + capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("local_file", "override", "expected"), [
+    pytest.param(None, None, ("archive-account", "archive ${LITERAL} password"), id="archive-fallback"),
+    pytest.param("collector", None, ("local-account", "local-password"), id="local-first"),
+    pytest.param("explicit", None, ("local-account", "local-password"), id="explicit-env-file"),
+    pytest.param(None, "shell", ("shell-account", "shell-password"), id="shell-first"),
+    pytest.param(None, "cli", ("cli-account", "shell-password"), id="cli-account-first"),
+])
+def test_cli_resolves_credentials_from_checkout_owning_default_assets(
+    local_file, override, expected, tmp_path, monkeypatch, caplog, capsys,
+):
+    workspace = tmp_path / "workspace"
+    checkout = workspace / "vendors/ribosome"
+    archive_checkout = tmp_path / "archive-checkout"
+    archive_env = archive_checkout / "utils/krl/.env"
+    archive_env.parent.mkdir(parents=True)
+    archive_env.write_text(
+        "KUKACENTER_ACCOUT=archive-account\n"
+        "KUKACENTER_PASSWORD='archive ${LITERAL} password'\n"
+        "COLLECT_CONCURRENCY=3\n"
+        "UNRELATED_KRL_TEST_VARIABLE=never-exported\n", encoding="utf-8",
+    )
+    relative_questions = Path("assets/KUKA/KRL/krl_questions_1000.md")
+    questions = archive_checkout / relative_questions
+    questions.parent.mkdir(parents=True)
+    questions.write_text("## 0019 真空搬运\n\n完整问题\n", encoding="utf-8")
+    (workspace / "assets").mkdir(parents=True)
+    (workspace / "assets/KUKA").symlink_to(archive_checkout / "assets/KUKA", target_is_directory=True)
+    local_env = tmp_path / "explicit.env" if local_file == "explicit" else checkout / "utils/krl/.env"
+    local_env.parent.mkdir(parents=True, exist_ok=True)
+    if local_file:
+        local_env.write_text(
+            "KUKACENTER_ACCOUT=local-account\nKUKACENTER_PASSWORD=local-password\nCOLLECT_CONCURRENCY=2\n",
+            encoding="utf-8",
+        )
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    (cwd / ".env").write_text("KUKACENTER_ACCOUT=decoy-account\nKUKACENTER_PASSWORD=decoy-password\n",
+                             encoding="utf-8")
+    monkeypatch.chdir(cwd)
+    monkeypatch.setattr(collector, "ROOT", checkout)
+    monkeypatch.setattr(collector, "ENV_FILE", local_env)
+    monkeypatch.delenv("KUKACENTER_ACCOUT", raising=False)
+    monkeypatch.delenv("KUKACENTER_PASSWORD", raising=False)
+    monkeypatch.delenv("UNRELATED_KRL_TEST_VARIABLE", raising=False)
+    monkeypatch.delenv("COLLECT_CONCURRENCY")
+    monkeypatch.setenv("LITERAL", "must-not-expand")
+    if override:
+        monkeypatch.setenv("KUKACENTER_ACCOUT", "shell-account")
+        monkeypatch.setenv("KUKACENTER_PASSWORD", "shell-password")
+        monkeypatch.setenv("COLLECT_CONCURRENCY", "4")
+
+    session = Session([])
+    monkeypatch.setattr(requests, "Session", lambda: session)
+    logins = []
+    monkeypatch.setattr(collector.KukaClient, "login",
+                        lambda client, username, password, **kwargs: logins.append((username, password)))
+    monkeypatch.setattr(collector.KukaClient, "ask", lambda *args: (ANSWER, {}))
+    profile = replace(collector.KRL_PROFILE, questions=checkout / relative_questions)
+    output = tmp_path / "qa.md"
+    arguments = ["--output", str(output), "--concurrency", "1"]
+    if override == "cli":
+        arguments.extend(["--username", "cli-account"])
+
+    assert collector.main(arguments, profile=profile) == 0
+    assert logins == [expected] and not session.calls
+    assert "UNRELATED_KRL_TEST_VARIABLE" not in os.environ
+    assert os.environ.get("KUKACENTER_PASSWORD") == ("shell-password" if override else None)
+    captured = capsys.readouterr()
+    diagnostics = caplog.text + captured.out + captured.err
+    assert all(value not in diagnostics for value in (*expected, "never-exported"))
+    assert collector.main(["--output", str(output), "--dry-run"], profile=profile) == 0
+    expected_concurrency = 4 if override else 2 if local_file else 3
+    assert f"Concurrency: {expected_concurrency}" in capsys.readouterr().out
+    assert logins == [expected] and os.environ.get("COLLECT_CONCURRENCY") == ("4" if override else None)
 
 
 def test_default_credentials_file_is_beside_collector():

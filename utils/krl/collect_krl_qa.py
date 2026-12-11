@@ -3,7 +3,8 @@
 
 Run ``python utils/krl/collect_krl_qa.py --dry-run`` first. Live runs read the
 KUKACENTER_ACCOUT and KUKACENTER_PASSWORD values from utils/krl/.env beside this
-script. COLLECT_CONCURRENCY in that file sets the default concurrent questions
+script or the checkout that owns the linked assets/KUKA directory.
+COLLECT_CONCURRENCY in that file sets the default concurrent questions
 (otherwise 1). Existing environment values take precedence. Use --username and
 --concurrency to override their settings. The CLI automatically accepts the
 site's login policies and prompts for the image CAPTCHA. Use --auto-captcha
@@ -116,6 +117,10 @@ class LoginCancelled(CollectionError):
 
 class SessionAccessError(CollectionError):
     """An authentication, proxy access, or TLS failure affects the whole session."""
+
+
+class LoginRejectedError(SessionAccessError):
+    """CAS rejected the login form and the same attempt should not be replayed."""
 
 
 class ApiRejectedError(CollectionError):
@@ -253,8 +258,23 @@ def http_failure(exc: Exception, context: str, *, opening_stream=False) -> Colle
     return error_type(f"{context}: {reason}")
 
 
+def _settings_file():
+    relative_env = Path("utils/krl/.env")
+    if ENV_FILE.is_file() or ENV_FILE != ROOT / relative_env:
+        return ENV_FILE
+    for parent in (ROOT, *ROOT.parents):
+        assets = parent / "assets/KUKA"
+        if assets.is_dir():
+            asset_env = assets.resolve().parent.parent / relative_env
+            return asset_env if asset_env.is_file() else ENV_FILE
+    return ENV_FILE
+
+
 def _load_local_settings():
-    """Read the script-local .env without interpolation or environment exports."""
+    """Read collector settings without interpolation or environment exports."""
+    settings_file = _settings_file()
+    if not settings_file.is_file():
+        return {}
     try:
         from dotenv import dotenv_values
     except ImportError as exc:
@@ -262,18 +282,17 @@ def _load_local_settings():
             "Install python-dotenv: python -m pip install python-dotenv"
         ) from exc
     # Credentials can contain literal ${...}; do not interpolate password text.
-    return dotenv_values(ENV_FILE, interpolate=False)
+    if settings_file != ENV_FILE:
+        LOG.info("Loading KUKA collector settings from %s", settings_file)
+    return dotenv_values(settings_file, interpolate=False)
 
 
 def load_concurrency() -> int:
-    """Resolve the default from the process environment, local .env, then 1."""
+    """Resolve the default from the process environment, collector .env, then 1."""
     if "COLLECT_CONCURRENCY" in os.environ:
         value = os.environ["COLLECT_CONCURRENCY"]
     else:
-        value = (
-            _load_local_settings().get("COLLECT_CONCURRENCY")
-            if ENV_FILE.is_file() else None
-        )
+        value = _load_local_settings().get("COLLECT_CONCURRENCY")
     if value is None:
         return 1
     try:
@@ -449,7 +468,8 @@ class KukaClient:
     def request(self, method, url, *, deadline=None, **kwargs):
         # No blanket POST retries: callers choose stage boundaries explicitly.
         kwargs.setdefault("timeout", (20, self.request_timeout))
-        if urlsplit(url).hostname == "chat.kukacenter.com":
+        address = urlsplit(url)
+        if address.hostname == "chat.kukacenter.com":
             kwargs.setdefault(
                 "headers", {"Origin": CHAT_URL, "Referer": CHAT_URL + "/"}
             )
@@ -464,7 +484,6 @@ class KukaClient:
         try:
             response = self.session.request(method, url, **kwargs)
         except Exception as exc:
-            address = urlsplit(url)
             failure = http_failure(
                 exc, f"{method} {address.path}",
                 opening_stream=(address.scheme == "https" and kwargs.get("stream", False)
@@ -478,6 +497,9 @@ class KukaClient:
         if not 200 <= response.status_code < 300:
             response.close()
             error_type = CollectionError
+            if (response.status_code == 401 and method == "POST"
+                    and address.hostname == "sso.kukacenter.com" and address.path == "/cas/login"):
+                raise LoginRejectedError("KUKA Center rejected sign-in (HTTP 401). Check the account and password.")
             if response.status_code in (401, 403, 407):
                 error_type = SessionAccessError
             elif response.status_code == 429 and self.project_pacing:
@@ -487,7 +509,7 @@ class KukaClient:
             elif response.status_code in (408, 429, 500, 502, 503, 504):
                 error_type = RetryableCollectionError
             raise error_type(
-                f"{method} {urlsplit(url).path}: HTTP {response.status_code}"
+                f"{method} {address.path}: HTTP {response.status_code}"
             )
         return response
 
@@ -540,27 +562,82 @@ class KukaClient:
                 raise CollectionError("Login CAPTCHA endpoint did not return an image")
             return captcha_uuid, response.content
 
-    def login(self, username, password=None, *, accept_terms=False):
+    def _open_login_form(self):
         with self.retry(
             "Open KUKA Center login page",
             lambda: self.request("GET", MAIN_URL + "/chat"),
         ) as response:
             login_url = response.url
             form = LoginForm(response.text)
-        if form.found:
-            address = urlsplit(login_url)
-            if (
-                address.scheme != "https"
-                or address.hostname != "sso.kukacenter.com"
-                or address.path != "/cas/login"
-            ):
-                raise CollectionError(
-                    "Unexpected login destination; credentials were not sent"
+        if not form.found:
+            return login_url, None
+        address = urlsplit(login_url)
+        if (
+            address.scheme != "https"
+            or address.hostname != "sso.kukacenter.com"
+            or address.path != "/cas/login"
+        ):
+            raise CollectionError(
+                "Unexpected login destination; credentials were not sent"
+            )
+        if not form.fields.get("execution"):
+            raise CollectionError(
+                "Login flow token is missing; site interface may have changed"
+            )
+        return login_url, form
+
+    def _submit_login_form(self, login_url, form, username, password, *, auto_captcha):
+        with tempfile.TemporaryDirectory(prefix=f"{self.profile.key}-login-") as temporary:
+            captcha_path = Path(temporary) / "captcha.png"
+            captcha_uuid, image = self.retry(
+                "Fetch KUKA Center CAPTCHA",
+                lambda: self._fetch_captcha(login_url),
+            )
+            captcha_path.write_bytes(image)
+            captcha_path.chmod(0o600)
+            if auto_captcha:
+                try:
+                    captcha = solve_captcha(image)
+                except CaptchaError as exc:
+                    raise CollectionError(str(exc)) from exc
+                LOG.info("Read four CAPTCHA characters locally; submitting login")
+            else:
+                print(
+                    f"Open this image and read the site's CAPTCHA: {captcha_path}",
+                    flush=True,
                 )
-            if not form.fields.get("execution"):
-                raise CollectionError(
-                    "Login flow token is missing; site interface may have changed"
-                )
+                captcha = input("CAPTCHA (4 characters, or blank to cancel): ").strip()
+                if not captcha:
+                    raise LoginCancelled("Login cancelled at the CAPTCHA prompt")
+            if len(captcha) != 4:
+                raise CollectionError("A four-character CAPTCHA is required")
+            fields = dict(form.fields)
+            fields.update(
+                username=username,
+                # The site's beforeSubmit() applies md5 to the password.
+                password=hashlib.md5(
+                    password.encode("utf-8"), usedforsecurity=False
+                ).hexdigest(),
+                loginType="0",
+                uuid=captcha_uuid,
+                captcha=captcha,
+                _eventId="submit",
+            )
+            with self.request(
+                "POST",
+                login_url,
+                data=fields,
+                headers={
+                    "Origin": "https://sso.kukacenter.com",
+                    "Referer": login_url,
+                },
+            ) as response:
+                if LoginForm(response.text).found or urlsplit(response.url).hostname == "sso.kukacenter.com":
+                    raise LoginRejectedError("KUKA Center rejected sign-in. Check the account and password.")
+
+    def login(self, username, password=None, *, accept_terms=False):
+        login_url, form = self._open_login_form()
+        if form is not None:
             if not accept_terms:
                 print("KUKA Center login requires agreement to these site policies:")
                 print("\n".join(TERMS))
@@ -573,58 +650,17 @@ class KukaClient:
                 password = getpass.getpass("KUKA Center password: ")
             if not password:
                 raise CollectionError("A password is required")
-            with tempfile.TemporaryDirectory(prefix=f"{self.profile.key}-login-") as temporary:
-                captcha_path = Path(temporary) / "captcha.png"
-                captcha_uuid, image = self.retry(
-                    "Fetch KUKA Center CAPTCHA",
-                    lambda: self._fetch_captcha(login_url),
-                )
-                captcha_path.write_bytes(image)
-                captcha_path.chmod(0o600)
-                if self.auto_captcha:
-                    try:
-                        captcha = solve_captcha(image)
-                    except CaptchaError as exc:
-                        raise CollectionError(str(exc)) from exc
-                    LOG.info("Read four CAPTCHA characters locally; submitting login")
-                else:
-                    print(
-                        f"Open this image and read the site's CAPTCHA: {captcha_path}",
-                        flush=True,
-                    )
-                    captcha = input("CAPTCHA (4 characters, or blank to cancel): ").strip()
-                    if not captcha:
-                        raise LoginCancelled("Login cancelled at the CAPTCHA prompt")
-                if len(captcha) != 4:
-                    raise CollectionError("A four-character CAPTCHA is required")
-                fields = dict(form.fields)
-                fields.update(
-                    username=username,
-                    # The site's beforeSubmit() applies md5 to the password.
-                    password=hashlib.md5(
-                        password.encode("utf-8"), usedforsecurity=False
-                    ).hexdigest(),
-                    loginType="0",
-                    uuid=captcha_uuid,
-                    captcha=captcha,
-                    _eventId="submit",
-                )
-                with self.request(
-                    "POST",
-                    login_url,
-                    data=fields,
-                    headers={
-                        "Origin": "https://sso.kukacenter.com",
-                        "Referer": login_url,
-                    },
-                ) as response:
-                    if (
-                        LoginForm(response.text).found
-                        or urlsplit(response.url).hostname == "sso.kukacenter.com"
-                    ):
-                        raise CollectionError(
-                            "Login failed. Check credentials/CAPTCHA, then rerun"
-                        )
+            try:
+                self._submit_login_form(login_url, form, username, password, auto_captcha=self.auto_captcha)
+            except LoginRejectedError as error:
+                if not self.auto_captcha:
+                    raise
+                if not sys.stdin.isatty():
+                    raise LoginRejectedError(f"{error} Rerun without --auto-captcha to enter a fresh code.") from error
+                LOG.warning("%s Enter a fresh CAPTCHA to retry once.", error)
+                login_url, form = self._open_login_form()
+                if form is not None:
+                    self._submit_login_form(login_url, form, username, password, auto_captcha=False)
         # The main site signs its embedded chat login; CAS cookies alone do not
         # authenticate the chat host. Each requests.Session keeps both in memory.
         signature = self.retry(
@@ -1284,6 +1320,7 @@ def build_parser(*, profile=KRL_PROFILE):
 class CollectionAttempt:
     status: int
     saved: int = 0
+    retryable: bool = True
 
 
 def _select_pending(store, args, failed, skipped_this_run, updated_this_run):
@@ -1360,7 +1397,7 @@ def main(argv=None, *, profile=KRL_PROFILE, client_factory=None, retry_failed_ru
             attempt = _run_once(args, profile, client_factory, skipped_this_run, updated_this_run)
             if attempt.status == 0 and args.question_ids and skipped_this_run:
                 return 1
-            if attempt.status != 1 or not retry_failed_runs or args.dry_run or args.repair_headings:
+            if attempt.status != 1 or not attempt.retryable or not retry_failed_runs or args.dry_run or args.repair_headings:
                 return attempt.status
             failures_without_progress = 0 if attempt.saved else failures_without_progress + 1
             if failures_without_progress >= MAX_FAILED_RUNS_WITHOUT_PROGRESS:
@@ -1573,6 +1610,9 @@ def _run_once(args, profile, client_factory, skipped_this_run, updated_this_run)
         message = str(exc) if isinstance(exc, LoginCancelled) else "Stopped"
         LOG.info("%s. Completed pairs are preserved", message)
         return CollectionAttempt(130)
+    except LoginRejectedError as exc:
+        LOG.error("%s Completed pairs are preserved.", exc)
+        return CollectionAttempt(1, retryable=False)
     except (CollectionError, OSError, ValueError) as exc:
         message = (
             f"{type(exc).__name__} during HTTP response"
