@@ -6,6 +6,8 @@ shares login, empty-conversation recovery, streaming, validation, retries,
 concurrency, and atomic storage with the KRL collector. Credentials come from
 utils/krl/.env. Use --auto-captcha to read and submit the site's image CAPTCHA
 locally, or enter it at the prompt.
+Use ``--question-ids "0104, 0205"`` to recollect specific cases and update
+their archived answers after verification.
 """
 
 from __future__ import annotations

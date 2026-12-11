@@ -8,6 +8,8 @@ script. COLLECT_CONCURRENCY in that file sets the default concurrent questions
 --concurrency to override their settings. The CLI automatically accepts the
 site's login policies and prompts for the image CAPTCHA. Use --auto-captcha
 to recognize and submit the four characters with the optional local OCR engine.
+Use ``--question-ids "0104, 0205"`` to recollect specific cases and update
+their archived answers after verification.
 
 Uses the same signed login, KRL model, streaming, answer check, and saved-answer
 endpoints as the site's chat frontend. No browser dependency.
@@ -974,7 +976,7 @@ def _ask_sequentially(client, question, *, retry_rejected):
     return client.ask(question)
 
 
-async def _collect_concurrently(clients, pending, store, delay, *, skip_question=None):
+async def _collect_concurrently(clients, pending, store, delay, *, skip_question=None, save_answer=_save_answer):
     """Publish completed answers and report the failure and final worker limit."""
     idle = deque(clients)
     active = {}
@@ -1056,7 +1058,7 @@ async def _collect_concurrently(clients, pending, store, delay, *, skip_question
                     )
                 elif publishing:
                     try:
-                        _save_answer(store, question, answer, metadata)
+                        save_answer(store, question, answer, metadata)
                     except Exception as exc:
                         publishing = False
                         failure = exc
@@ -1128,7 +1130,7 @@ async def _collect_concurrently(clients, pending, store, delay, *, skip_question
     return failure, concurrency
 
 
-def _collect_with_workers(client, pending, store, concurrency, delay, *, skip_question=None):
+def _collect_with_workers(client, pending, store, concurrency, delay, *, skip_question=None, save_answer=_save_answer):
     import requests
 
     with ExitStack() as sessions:
@@ -1150,7 +1152,19 @@ def _collect_with_workers(client, pending, store, concurrency, delay, *, skip_qu
             worker._conversation_lock = client._conversation_lock
             worker._used_conversations = client._used_conversations
             clients.append(worker)
-        return asyncio.run(_collect_concurrently(clients, pending, store, delay, skip_question=skip_question))
+        return asyncio.run(
+            _collect_concurrently(clients, pending, store, delay, skip_question=skip_question, save_answer=save_answer)
+        )
+
+
+def _parse_question_ids(value):
+    parts = [part.strip() for part in value.split(",")]
+    if any(not re.fullmatch(r"[0-9]{1,4}", part) or int(part) == 0 for part in parts):
+        raise argparse.ArgumentTypeError('expected comma-separated positive IDs, such as "0104, 0205"')
+    ids = [int(part) for part in parts]
+    if len(ids) != len(set(ids)):
+        raise argparse.ArgumentTypeError("question IDs must be unique")
+    return ids
 
 
 def build_parser(*, profile=KRL_PROFILE):
@@ -1193,6 +1207,10 @@ def build_parser(*, profile=KRL_PROFILE):
     )
     parser.add_argument(
         "--end", type=int, help="Last sample ID, inclusive (default: all)"
+    )
+    parser.add_argument(
+        "--question-ids", type=_parse_question_ids, metavar='"0104, 0205"',
+        help="Recollect these comma-separated IDs and replace their archived replies after verification",
     )
     parser.add_argument("--batch-size", type=int, default=20)
     parser.add_argument(
@@ -1268,7 +1286,10 @@ class CollectionAttempt:
     saved: int = 0
 
 
-def _select_pending(store, args, failed, skipped_this_run):
+def _select_pending(store, args, failed, skipped_this_run, updated_this_run):
+    if args.question_ids:
+        finished = skipped_this_run | updated_this_run
+        return [store.questions[case_id] for case_id in args.question_ids if case_id not in finished], 0
     pending = store.pending(args.start, args.end)
     if failed is None:
         return pending, 0
@@ -1288,7 +1309,22 @@ def _select_pending(store, args, failed, skipped_this_run):
 def main(argv=None, *, profile=KRL_PROFILE, client_factory=None, retry_failed_runs=False):
     client_factory = KukaClient if client_factory is None else client_factory
     parser = build_parser(profile=profile)
+    if profile.questions.is_relative_to(ROOT) and not profile.questions.is_file():
+        relative_questions = profile.questions.relative_to(ROOT)
+        for parent in ROOT.parents:
+            questions = parent / relative_questions
+            if questions.is_file():
+                parser.set_defaults(questions=questions, output=questions.with_name(profile.output.name))
+                break
+    argv = list(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(argv)
+    if args.question_ids and (
+        args.start != profile.start or any(value.partition("=")[0] == "--start" for value in argv)
+        or args.end is not None or args.max_questions is not None
+        or getattr(args, "retry_failed", False) or args.repair_headings
+    ):
+        parser.error("--question-ids cannot be combined with --start, --end, --max-questions, "
+                     "--retry-failed, or --repair-headings")
     if args.dry_run and args.repair_headings:
         parser.error("--repair-headings cannot be combined with --dry-run")
     if args.concurrency is None:
@@ -1318,9 +1354,12 @@ def main(argv=None, *, profile=KRL_PROFILE, client_factory=None, retry_failed_ru
     args.project_pacing = ProjectPacing(args.concurrency, args.delay) if profile.key == "krlu" else None
     failures_without_progress = 0
     skipped_this_run = set()
+    updated_this_run = set()
     try:
         while True:
-            attempt = _run_once(args, profile, client_factory, skipped_this_run)
+            attempt = _run_once(args, profile, client_factory, skipped_this_run, updated_this_run)
+            if attempt.status == 0 and args.question_ids and skipped_this_run:
+                return 1
             if attempt.status != 1 or not retry_failed_runs or args.dry_run or args.repair_headings:
                 return attempt.status
             failures_without_progress = 0 if attempt.saved else failures_without_progress + 1
@@ -1342,16 +1381,26 @@ def main(argv=None, *, profile=KRL_PROFILE, client_factory=None, retry_failed_ru
         return 130
 
 
-def _run_once(args, profile, client_factory, skipped_this_run):
+def _run_once(args, profile, client_factory, skipped_this_run, updated_this_run):
     store = None
     initial_saved = None
+    initial_updated = len(updated_this_run)
     try:
         args.questions = args.questions.resolve()
         args.output = args.output.resolve()
         questions = parse_questions(args.questions)
-        for question in questions:
+        by_id = {question.id: question for question in questions}
+        if args.question_ids:
+            unknown = [case_id for case_id in args.question_ids if case_id not in by_id]
+            if unknown:
+                LOG.error("Unknown question IDs: %s", ", ".join(f"{case_id:04d}" for case_id in unknown))
+                return CollectionAttempt(2)
+            selected = [by_id[case_id] for case_id in args.question_ids]
+        else:
+            selected = questions
+        for question in selected:
             client_factory.validate_question(question)
-        if not args.repair_headings and args.start not in {question.id for question in questions}:
+        if not args.question_ids and not args.repair_headings and args.start not in by_id:
             raise CollectionError(f"Starting question {args.start:04d} does not exist")
         if args.questions.resolve() == args.output.resolve():
             raise CollectionError("Question source and output must be different files")
@@ -1361,12 +1410,14 @@ def _run_once(args, profile, client_factory, skipped_this_run):
                 title=profile.title, mode=profile.mode,
             )
             failed = FailedQuestions(args.output) if profile.key == "krlu" else None
-            pending, previously_failed = _select_pending(store, args, failed, skipped_this_run)
+            pending, previously_failed = _select_pending(store, args, failed, skipped_this_run, updated_this_run)
             print(
                 f"Source: {len(questions)} questions; saved: {len(store.completed_ids)}; pending: {len(pending)}"
             )
             if previously_failed:
                 print(f"Previously failed in range: {previously_failed}; report: {failed.path}")
+            if args.question_ids:
+                print("Selected question IDs: " + ", ".join(f"{question.id:04d}" for question in pending))
             if pending:
                 print(
                     f"Next: {pending[0].id:04d} {pending[0].title}; last: {pending[-1].id:04d}"
@@ -1393,13 +1444,14 @@ def _run_once(args, profile, client_factory, skipped_this_run):
                 args.output, questions, args.batch_size,
                 title=profile.title, mode=profile.mode,
             )
-            store.ensure_heading_hierarchy()
-            store.ensure_order()
+            if not args.question_ids:
+                store.ensure_heading_hierarchy()
+                store.ensure_order()
             initial_saved = len(store.completed_ids)
             failed = FailedQuestions(args.output) if profile.key == "krlu" else None
             if failed is not None:
-                failed.discard_completed(store.completed_ids)
-            pending, previously_failed = _select_pending(store, args, failed, skipped_this_run)
+                failed.discard_completed(updated_this_run if args.question_ids else store.completed_ids)
+            pending, previously_failed = _select_pending(store, args, failed, skipped_this_run, updated_this_run)
             if failed is not None and previously_failed and not args.retry_failed:
                 LOG.info("Skipping %d previously failed question(s) listed in %s", previously_failed, failed.path)
             if args.max_questions and pending:
@@ -1418,10 +1470,29 @@ def _run_once(args, profile, client_factory, skipped_this_run):
                 if isinstance(error, ApiRejectedError) and error.path == "/api/session/saveOrUpdate":
                     return False
                 reason = _failure_reason(error)
-                failed.record(question, reason)
+                if args.question_ids:
+                    LOG.warning("Question %04d was not updated (%s)", question.id, reason)
+                else:
+                    failed.record(question, reason)
+                    LOG.warning("Skipped question %04d (%s). Recorded in %s", question.id, reason, failed.path)
                 skipped_this_run.add(question.id)
-                LOG.warning("Skipped question %04d (%s). Recorded in %s", question.id, reason, failed.path)
                 return True
+
+            def save_targeted_answer(store, question, answer, metadata):
+                if metadata.get("answer_check_passed") is not True:
+                    skip_failed_question(question, CollectionError("KUKA Center answer check did not pass"))
+                    return
+                if question.id in store.completed_ids:
+                    path = store.replace(question, answer, metadata)
+                    LOG.info("Updated %04d (%d characters) -> %s", question.id, len(answer), path)
+                else:
+                    _save_answer(store, question, answer, metadata)
+                updated_this_run.add(question.id)
+                if failed is not None:
+                    failed.discard_completed({question.id})
+
+            save_answer = save_targeted_answer if args.question_ids else _save_answer
+            can_skip_question = bool(args.question_ids) or failed is not None
 
             try:
                 import requests
@@ -1463,7 +1534,8 @@ def _run_once(args, profile, client_factory, skipped_this_run):
                 if args.concurrency > 1:
                     failure, args.concurrency = _collect_with_workers(
                         client, pending, store, args.concurrency, args.delay,
-                        skip_question=skip_failed_question if failed is not None else None,
+                        skip_question=skip_failed_question if can_skip_question else None,
+                        save_answer=save_answer,
                     )
                     if failure is not None:
                         raise failure
@@ -1478,18 +1550,20 @@ def _run_once(args, profile, client_factory, skipped_this_run):
                             profile.mode,
                         )
                         try:
-                            answer, metadata = _ask_sequentially(client, question, retry_rejected=failed is not None)
+                            answer, metadata = _ask_sequentially(client, question, retry_rejected=can_skip_question)
                         except (CollectionError, UnicodeError) as exc:
-                            if failed is None or not skip_failed_question(question, exc):
+                            if not can_skip_question or not skip_failed_question(question, exc):
                                 raise
                         else:
-                            _save_answer(store, question, answer, metadata)
+                            save_answer(store, question, answer, metadata)
                         if index + 1 < len(pending):
                             time.sleep(args.delay)
-            if failed is not None:
+            if failed is not None and not args.question_ids:
                 failed.discard_completed(store.completed_ids)
                 if skipped_this_run:
                     LOG.warning("Finished with %d unanswered question(s) in %s", len(skipped_this_run), failed.path)
+            if args.question_ids:
+                LOG.info("Updated %d selected question(s); %d failed", len(updated_this_run), len(skipped_this_run))
             LOG.info(
                 "Finished: %d Q&A pairs saved across output batches",
                 len(store.completed_ids),
@@ -1515,6 +1589,8 @@ def _run_once(args, profile, client_factory, skipped_this_run):
             type(exc).__name__,
         )
     saved = len(store.completed_ids) - initial_saved if initial_saved is not None else 0
+    if args.question_ids:
+        saved = len(updated_this_run) - initial_updated
     return CollectionAttempt(1, saved)
 
 

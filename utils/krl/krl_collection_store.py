@@ -148,7 +148,10 @@ def parse_questions(path: str | Path) -> list[Question]:
 
 
 def _read_batch(path: Path) -> tuple[bytes, list[_Saved]]:
-    original = path.read_bytes()
+    return _parse_batch(path, path.read_bytes())
+
+
+def _parse_batch(path: Path, original: bytes) -> tuple[bytes, list[_Saved]]:
     text = original.decode("utf-8-sig")
     headings = []
     active_record = None
@@ -318,7 +321,7 @@ class CollectionStore:
     """Keep completed answers in source order, filling batches before creating more.
 
     One collector process should own an output series at a time. The caller can
-    hold a process lock for the duration of its browser session. Each save also
+    hold a process lock for the duration of its browser session. Each write also
     reloads all outputs to detect changes made since this instance was created.
     Call recover() under that lock before opening an interrupted batch rewrite.
     """
@@ -530,4 +533,34 @@ class CollectionStore:
         previous = path.read_bytes() if path.exists() else self._default_prefix
         _atomic_bytes(path, previous + b"\n\n" + block)
         self._reload()
+        return path
+
+    def replace(self, question: Question, answer: str, metadata: dict) -> Path:
+        """Replace one archived answer with a verified response in the same batch."""
+        if self.questions.get(question.id) != question:
+            raise ValueError(f"Question {question.id:04d} does not match the source")
+        if not answer.strip():
+            raise ValueError("Cannot replace an answer with an empty response")
+        if (metadata or {}).get("answer_check_passed") is not True:
+            raise ValueError(f"Refusing to replace answer {question.id:04d} with an unverified response")
+        self._reload()
+        existing = self._saved.get(question.id)
+        if existing is None:
+            raise ValueError(f"No existing answer to replace for {question.id:04d}")
+        path = existing.path
+        trailing = existing.raw[len(existing.raw.rstrip(b"\r\n")):]
+        block = _render_record(existing.question, answer, metadata).rstrip(b"\r\n") + trailing
+        if block == existing.raw:
+            return path
+
+        previous = path.read_bytes()
+        if previous.count(existing.raw) != 1:
+            raise ValueError(f"Cannot locate a unique answer for {question.id:04d} in {path}")
+        updated = previous.replace(existing.raw, block, 1)
+        _, records = _parse_batch(path, updated)
+        replacement = next(record for record in records if record.question.id == question.id)
+        if replacement.answer != answer:
+            raise ValueError(f"Replacement answer {question.id:04d} cannot be read back unchanged")
+        _atomic_bytes(path, updated)
+        self._saved[question.id] = replacement
         return path

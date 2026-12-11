@@ -107,6 +107,58 @@ def test_kqa_help_works_without_local_settings_from_another_directory(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
+@pytest.mark.parametrize(("entry", "profile"), [
+    pytest.param(kqa.main, kqa.PROFILE, id="kqa"),
+    pytest.param(collector.main, collector.KRL_PROFILE, id="krl"),
+])
+@pytest.mark.parametrize("outcome", ["preview", "verified", "flagged"])
+def test_question_ids_retries_exact_cases_in_kqa_and_krl(entry, profile, outcome, tmp_path, monkeypatch, capsys):
+    source = tmp_path / "questions.md"
+    source.write_text("## 0001 控制柜型号\n\n如何确认控制柜型号？\n\n"
+                      "## 0002 软件版本\n\n如何确认 KSS 版本？\n\n"
+                      "## 0003 操作日志\n\n如何查找最近的操作日志？\n", encoding="utf-8")
+    first, neighbor, missing = collector.parse_questions(source)
+    output = tmp_path / "qa.md"
+    store = collector.CollectionStore(output, (first, neighbor, missing), title=profile.title, mode=profile.mode)
+    store.save(first, collector.REFUSAL, {"answer_check_passed": False})
+    store.save(neighbor, "原有回答", {"answer_check_passed": True})
+    before = output.read_bytes()
+    previous_neighbor = _saved_records(output)[1]
+    arguments = ["--questions", str(source), "--output", str(output), "--concurrency", "1",
+                 "--delay", "0", "--question-ids", " 0001, 3 "]
+    monkeypatch.setattr(requests.Session, "request", lambda *_, **__: pytest.fail("live request"))
+
+    if outcome == "preview":
+        monkeypatch.setattr(collector, "load_credentials", lambda *_: pytest.fail("dry run requested login"))
+        assert entry([*arguments, "--dry-run"]) == 0
+        assert "Selected question IDs: 0001, 0003" in capsys.readouterr().out
+        assert output.read_bytes() == before
+        return
+
+    asked = []
+    verified = outcome == "verified"
+
+    def ask(client, question):
+        assert client.profile == profile
+        asked.append(question)
+        return ANSWER if verified else collector.REFUSAL, {"answer_check_passed": verified}
+
+    monkeypatch.setattr(collector, "load_credentials", lambda _: ("test-account", "test-password"))
+    monkeypatch.setattr(collector.KukaClient, "login", Mock())
+    monkeypatch.setattr(collector.KukaClient, "ask", ask)
+    assert entry(arguments) == (0 if verified else 1)
+    assert asked == [first, missing]
+    assert list(tmp_path.glob("qa*.md")) == [output]
+    if verified:
+        replaced, retained, appended = _saved_records(output)
+        assert replaced.question == first and appended.question == missing
+        assert replaced.answer == appended.answer == ANSWER
+        assert replaced.metadata["answer_check_passed"] is True
+        assert retained.raw.rstrip() == previous_neighbor.raw.rstrip()
+    else:
+        assert output.read_bytes() == before
+
+
 @pytest.mark.parametrize("reuse_conversation", [False, True])
 def test_kqa_ask_selects_smart_mode_and_checks_persisted_answer(reuse_conversation):
     question = collector.Question(1, "控制系统版本", "如何确认控制柜型号与 KSS 版本？")

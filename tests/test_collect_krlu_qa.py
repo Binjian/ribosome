@@ -491,6 +491,113 @@ def test_normal_resume_recovers_legacy_creation_failures_only(tmp_path, monkeypa
     assert [entry["id"] for entry in json.loads(report.path.read_text())] == [417]
 
 
+@pytest.fixture
+def krlu_retry_archive(tmp_path):
+    source = tmp_path / "questions.md"
+    source.write_text("\n".join(f"## {number:04d} 程序理解{number}\n\n{PROMPT}"
+                                for number in (102, 103, 104, 105, 205, 206)), encoding="utf-8")
+    questions = {question.id: question for question in collector.parse_questions(source)}
+    output = tmp_path / "qa.md"
+    store = collector.CollectionStore(output, questions.values(), batch_size=2)
+    for number in (102, 103):
+        store.save(questions[number], ANSWER, {"answer_check_passed": True})
+    replacement_batch = store.save(questions[104], collector.REFUSAL, {"answer_check_passed": False})
+    store.save(questions[105], ANSWER, {"answer_check_passed": True})
+    report = collector.FailedQuestions(output)
+    for number in (205, 206):
+        report.record(questions[number], "Stream and saved answer differ")
+    arguments = ["--questions", str(source), "--output", str(output), "--batch-size", "2",
+                 "--concurrency", "1", "--delay", "0", "--retries", "0"]
+    return SimpleNamespace(questions=questions, output=output, replacement_batch=replacement_batch,
+                           report_path=report.path, arguments=arguments)
+
+
+def test_question_ids_preview_selects_existing_and_failed_cases(krlu_retry_archive, monkeypatch, capsys):
+    archive = krlu_retry_archive
+    monkeypatch.setattr(collector, "load_credentials", lambda *_: pytest.fail("dry run requested login"))
+    assert krlu.main([*archive.arguments, "--question-ids", "0104, 0205", "--dry-run"]) == 0
+    preview = capsys.readouterr().out
+    assert "pending: 2" in preview
+    assert "0104" in preview and "0205" in preview and "0206" not in preview
+
+
+@pytest.mark.parametrize("ids", ["", "0104,", "0104,104", "0104,0", "0104,-205", "0104,other"])
+def test_question_ids_rejects_invalid_lists_before_login(ids, krlu_retry_archive, monkeypatch):
+    monkeypatch.setattr(collector, "load_credentials", lambda *_: pytest.fail("invalid selection requested login"))
+    with pytest.raises(SystemExit, match="2"):
+        krlu.main([*krlu_retry_archive.arguments, "--question-ids", ids])
+
+
+@pytest.mark.parametrize("flags", [
+    ["--start", "1"], ["--end", "205"], ["--max-questions", "2"], ["--retry-failed"], ["--repair-headings"],
+])
+def test_question_ids_rejects_other_selection_options(flags, krlu_retry_archive, monkeypatch):
+    monkeypatch.setattr(collector, "load_credentials", lambda *_: pytest.fail("conflicting selection requested login"))
+    with pytest.raises(SystemExit, match="2"):
+        krlu.main([*krlu_retry_archive.arguments, "--question-ids", "0104", *flags])
+
+
+def test_question_ids_rejects_unknown_ids_before_login(krlu_retry_archive, monkeypatch, caplog):
+    monkeypatch.setattr(collector, "load_credentials", lambda *_: pytest.fail("unknown case requested login"))
+    assert krlu.main([*krlu_retry_archive.arguments, "--question-ids", "0104,0207"]) == 2
+    assert "0207" in caplog.text
+
+
+def test_question_ids_replaces_only_selected_archive_records(krlu_retry_archive, monkeypatch):
+    archive = krlu_retry_archive
+    first_batch = archive.output.read_bytes()
+    old_answer, neighboring_answer = _saved_records(archive.replacement_batch)
+    assert old_answer.metadata["answer_check_passed"] is False
+    ask = Mock(return_value=(ANSWER, {"answer_check_passed": True}))
+    monkeypatch.setattr(requests.Session, "request", lambda *_, **__: pytest.fail("live request"))
+    monkeypatch.setattr(collector, "load_credentials", lambda _: ("test-account", "test-password"))
+    monkeypatch.setattr(krlu.KrluClient, "login", Mock())
+    monkeypatch.setattr(krlu.KrluClient, "ask", ask)
+    assert krlu.main([*archive.arguments, "--question-ids", "0104, 0205"]) == 0
+
+    assert [call.args[0].id for call in ask.call_args_list] == [104, 205]
+    assert archive.output.read_bytes() == first_batch
+    replaced, neighboring_after = _saved_records(archive.replacement_batch)
+    assert replaced.question == old_answer.question
+    assert replaced.answer == ANSWER and replaced.metadata["answer_check_passed"] is True
+    assert neighboring_after.raw == neighboring_answer.raw
+    new_answer, = _saved_records(archive.output.with_name("qa_003.md"))
+    assert new_answer.question == archive.questions[205] and new_answer.answer == ANSWER
+    assert [entry["id"] for entry in json.loads(archive.report_path.read_text())] == [206]
+
+
+def test_question_ids_keeps_previous_record_if_replacement_is_flagged(krlu_retry_archive, monkeypatch):
+    archive = krlu_retry_archive
+    before = archive.replacement_batch.read_bytes()
+    ask = Mock(return_value=(collector.REFUSAL, {"answer_check_passed": False, "session_id": "new-attempt"}))
+    monkeypatch.setattr(requests.Session, "request", lambda *_, **__: pytest.fail("live request"))
+    monkeypatch.setattr(collector, "load_credentials", lambda _: ("test-account", "test-password"))
+    monkeypatch.setattr(krlu.KrluClient, "login", Mock())
+    monkeypatch.setattr(krlu.KrluClient, "ask", ask)
+    assert krlu.main([*archive.arguments, "--question-ids", "0104"]) == 1
+    ask.assert_called_once_with(archive.questions[104])
+    assert archive.replacement_batch.read_bytes() == before
+
+
+def test_question_ids_restart_retries_only_unfinished_targets(krlu_retry_archive, monkeypatch):
+    archive = krlu_retry_archive
+    verified = ANSWER, {"answer_check_passed": True}
+    ask = Mock(side_effect=[verified, collector.SessionAccessError("Login expired"), verified])
+    login = Mock()
+    pauses = []
+    monkeypatch.setattr(requests.Session, "request", lambda *_, **__: pytest.fail("live request"))
+    monkeypatch.setattr(collector, "load_credentials", lambda _: ("test-account", "test-password"))
+    monkeypatch.setattr(krlu.KrluClient, "login", login)
+    monkeypatch.setattr(krlu.KrluClient, "ask", ask)
+    monkeypatch.setattr(collector, "time", SimpleNamespace(sleep=pauses.append))
+
+    assert krlu.main([*archive.arguments, "--question-ids", "0104,0205"], retry_failed_runs=True) == 0
+    assert [call.args[0].id for call in ask.call_args_list] == [104, 205, 205]
+    assert login.call_count == 2 and [delay for delay in pauses if delay] == [10]
+    assert _saved_records(archive.replacement_batch)[0].answer == ANSWER
+    assert [entry["id"] for entry in json.loads(archive.report_path.read_text())] == [206]
+
+
 @pytest.mark.parametrize("case", ["ready", "wrong-question", "missing-dat", "duplicate", "training"])
 def test_recover_unasked_numbered_project_without_uploading_again(case, krlu_question_bank):
     question = next(q for q in collector.parse_questions(krlu_question_bank) if q.id == 416)

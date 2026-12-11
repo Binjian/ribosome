@@ -7,6 +7,8 @@ empty-conversation recovery, streaming validation, retries, concurrency, and
 atomic storage with the existing collectors. Credentials come from utils/krl/.env
 and --auto-captcha reads and submits the site's image CAPTCHA locally.
 Without that option, enter the four characters at the prompt.
+Use ``--question-ids "0104, 0205"`` to recollect specific cases and update
+their archived answers after the new replies pass verification.
 """
 
 from __future__ import annotations
